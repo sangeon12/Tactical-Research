@@ -1,5 +1,7 @@
 using System.Text.Json;
 using HtmlAgilityPack;
+using Svg.Skia;
+using SkiaSharp;
 
 namespace Tactical_Research;
 
@@ -39,7 +41,7 @@ internal static class Items
         var document = new HtmlDocument();
         document.LoadHtml(html);
 
-        var rows = document.DocumentNode.SelectNodes("//tbody[@class='[&_tr:last-child]:shadow-none.[&_tr]:h-12']/tr");
+        var rows = document.DocumentNode.SelectNodes("//tbody[contains(@class, ':shadow-none') and contains(@class, ':h-12')]/tr");
 
         if (rows == null || rows.Count == 0)
             throw new Exception("아이템 목록을 찾을 수 없습니다.");
@@ -71,7 +73,18 @@ internal static class Items
 
             var imageUrl = new Uri(new Uri(Url), source);
 
-            var extension = Path.GetExtension(imageUrl.AbsolutePath);
+            using var imageResponse = await client.GetAsync(imageUrl);
+
+            imageResponse.EnsureSuccessStatusCode();
+
+            var imageBytes = await imageResponse.Content.ReadAsByteArrayAsync();
+            var contentType = imageResponse.Content.Headers.ContentType?.MediaType;
+            var extension = Path.GetExtension(imageUrl.AbsolutePath).ToLowerInvariant();
+
+            var isSvg = extension == ".svg" || contentType == "image/svg+xml";
+
+            if (isSvg)
+                extension = ".png";
 
             if (string.IsNullOrEmpty(extension))
                 extension = ".img";
@@ -80,9 +93,25 @@ internal static class Items
             var fileName = id + extension;
             var filePath = Path.Combine(ImagePath, fileName);
 
-            var imageBytes = await client.GetByteArrayAsync(imageUrl);
+            if (isSvg)
+            {
+                using var stream = new MemoryStream(imageBytes);
+                using var svg = new SKSvg();
 
-            await File.WriteAllBytesAsync(filePath, imageBytes);
+                if (svg.Load(stream) == null)
+                    throw new Exception($"SVG 로드 실패: {name}");
+
+                svg.Save(filePath, SKColors.Transparent, SKEncodedImageFormat.Png, 100, 1f, 1f);
+
+                if (!File.Exists(filePath) || new FileInfo(filePath).Length == 0)
+                    throw new Exception($"PNG 변환 실패: {name}");
+
+                Console.WriteLine($"[INFO] SVG → PNG 변환 완료: {name}");
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(filePath, imageBytes);
+            }
 
             items.Add(new ItemData(
                 id,
