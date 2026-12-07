@@ -36,8 +36,8 @@ internal static class Program
     {
         Console.WriteLine("[INFO] 데이터 수집 시작");
     
-        await Items.CollectAsync();
-        await Augments.CollectAsync();
-        //await Champions.CollectAsync();
+        //await Items.CollectAsync();
+        //await Augments.CollectAsync();
+        await Roster.CollectAsync();
     }
 }
