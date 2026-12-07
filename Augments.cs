@@ -2,6 +2,7 @@ using System.Text.Json;
 using HtmlAgilityPack;
 using Svg.Skia;
 using SkiaSharp;
+using Tactical_Research.Modules;
 
 namespace Tactical_Research;
 
@@ -166,12 +167,19 @@ internal static class Augments
                     new FileInfo(filePath).Length == 0)
                     throw new Exception($"이미지 저장 실패: {name}");
 
+                var (dHash, pHash) = ImageHash.Compute(filePath);
+
                 augments.Add(new AugmentData
                 {
                     Id = id,
                     Name = name,
                     Tier = tier,
-                    Image = $"Images/{fileName}"
+                    Image = $"Images/{fileName}",
+                    Hashes = new Dictionary<string, string>
+                    {
+                        ["dHash"] = dHash,
+                        ["pHash"] = pHash
+                    }
                 });
 
                 Console.WriteLine(
@@ -227,5 +235,6 @@ internal static class Augments
         public string Name { get; set; } = "";
         public string Tier { get; set; } = "";
         public string Image { get; set; } = "";
+        public Dictionary<string, string> Hashes { get; set; } = new();
     }
 }
