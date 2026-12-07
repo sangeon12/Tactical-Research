@@ -38,5 +38,6 @@ internal static class Program
     
         await Items.CollectAsync();
         await Champions.CollectAsync();
+        await Augments.CollectAsync();
     }
 }
