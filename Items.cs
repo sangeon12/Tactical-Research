@@ -6,5 +6,6 @@ internal static class Items
     {
         await Artifact.CollectAsync();
         await Radiant.CollectAsync();
+        await Combination.CollectAsync();
     }
 }

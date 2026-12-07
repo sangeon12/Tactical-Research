@@ -98,9 +98,6 @@ internal static class Augments
                     throw new Exception(
                         $"증강체 이미지 주소 누락: {name}");
 
-                if (!collected.Add(name))
-                    continue;
-
                 var imageUrl = new Uri(new Uri(Url), source);
 
                 using var imageResponse =
@@ -137,9 +134,21 @@ internal static class Augments
                     };
                 }
 
-                var id = $"augment_{augments.Count + 1:D3}";
+                var id = Uri.UnescapeDataString(
+                    Path.GetFileNameWithoutExtension(imageUrl.AbsolutePath));
+                
+                if (string.IsNullOrWhiteSpace(id) ||
+                    id == "." || id == ".." ||
+                    id.IndexOfAny("<>:\"/\\|?*".ToCharArray()) >= 0 ||
+                    id.Any(char.IsControl))
+                    throw new Exception($"증강체 ID 추출 실패: {name}");
+
+                if (!collected.Add(id))
+                    continue;
+                    
                 var fileName = id + extension;
                 var filePath = Path.Combine(ImagePath, fileName);
+
 
                 if (isSvg)
                 {

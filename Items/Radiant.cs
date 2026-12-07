@@ -1,6 +1,4 @@
-using System.Text;
 using System.Text.Json;
-using System.Security.Cryptography;
 using HtmlAgilityPack;
 using Svg.Skia;
 using SkiaSharp;
@@ -75,9 +73,6 @@ internal static class Radiant
                 string.IsNullOrWhiteSpace(source))
                 throw new Exception("찬란한 아이템 이름 또는 이미지 주소 누락");
 
-            if (!collected.Add(name))
-                continue;
-
             var imageUrl = new Uri(new Uri(Url), source);
 
             using var imageResponse = await client.GetAsync(imageUrl);
@@ -116,9 +111,17 @@ internal static class Radiant
                     : extension
             };
 
-            var id = "radiant_" + Convert.ToHexString(
-                SHA256.HashData(Encoding.UTF8.GetBytes(name)))
-                .ToLowerInvariant()[..16];
+            var id = Uri.UnescapeDataString(
+                Path.GetFileNameWithoutExtension(imageUrl.AbsolutePath));
+
+            if (string.IsNullOrWhiteSpace(id) ||
+                id == "." || id == ".." ||
+                id.IndexOfAny("<>:\"/\\|?*".ToCharArray()) >= 0 ||
+                id.Any(char.IsControl))
+                throw new Exception($"아이템 ID 추출 실패: {name}");
+
+            if (!collected.Add(id))
+                continue;
 
             var fileName = id + extension;
             var filePath = Path.Combine(ImagePath, fileName);
