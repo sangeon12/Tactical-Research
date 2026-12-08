@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Encodings.Web;
 
 namespace Tactical_Research;
@@ -17,6 +18,8 @@ internal static class Items
         await Radiant.CollectAsync();
         await Combination.CollectAsync();
 
+        await SynergyItems.InitializeAsync();
+
         await CreateIndexAsync();
     }
 
@@ -30,7 +33,8 @@ internal static class Items
             ("component", "Combination/Components.json"),
             ("combination", "Combination/Combinations.json"),
             ("artifact", "Artifact/data.json"),
-            ("radiant", "Radiant/data.json")
+            ("radiant", "Radiant/data.json"),
+            ("synergy", "Synergy/data.json")
         };
 
         foreach (var (type, dataPath) in sources)
@@ -53,11 +57,26 @@ internal static class Items
                     throw new Exception(
                         $"아이템 ID 누락: {fullPath}");
 
+                var hashes = element.GetProperty("hashes");
+
+                var dHash = hashes.GetProperty("dHash").GetString();
+                var pHash = hashes.GetProperty("pHash").GetString();
+
+                if (string.IsNullOrWhiteSpace(dHash) ||
+                    string.IsNullOrWhiteSpace(pHash))
+                    throw new Exception(
+                        $"아이템 해시값 누락: {id}");
+
                 if (!items.TryAdd(id, new ItemIndexData
                 {
                     Id = id,
                     Type = type,
-                    DataPath = dataPath
+                    DataPath = dataPath,
+                    Hashes = new Dictionary<string, string>
+                    {
+                        ["dHash"] = dHash,
+                        ["pHash"] = pHash
+                    }
                 }))
                     throw new Exception(
                         $"통합 아이템 ID 중복: {id}");
@@ -90,11 +109,11 @@ internal static class Items
     public static async Task CollectCompatibilityAsync()
     {
         await Compatibility.CollectAsync(
-            "https://op.gg/ko/tft/meta-trends/item?category=artifact",
+            "https://op.gg/ko/tft/meta-trends/item?region=kr&category=artifact",
             "artifact");
 
         await Compatibility.CollectAsync(
-            "https://op.gg/ko/tft/meta-trends/item?category=radiant",
+            "https://op.gg/ko/tft/meta-trends/item?region=kr&category=radiant",
             "radiant");
     }
 
@@ -103,5 +122,6 @@ internal static class Items
         public string Id { get; set; } = "";
         public string Type { get; set; } = "";
         public string DataPath { get; set; } = "";
+        public Dictionary<string, string> Hashes { get; set; } = new();
     }
 }
