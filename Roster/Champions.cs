@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Text.Json;
 using System.Text.Encodings.Web;
 using HtmlAgilityPack;
@@ -22,23 +21,14 @@ internal static class Champions
     private static readonly string ImagePath =
         Path.Combine(TempPath, "Images");
 
-    private static readonly string MappingPath =
-        Path.Combine(TempPath, "Mapping");
-
     private static readonly string JsonPath =
         Path.Combine(TempPath, "data.json");
-
-    private static readonly string SynergyJsonPath =
-        Path.Combine("TFT-Data", "Roster", "Synergy", "data.json");
 
     private static readonly string ItemDirectoryPath =
         Path.Combine("TFT-Data", "Items");
 
     private static readonly string ItemIndexPath =
         Path.Combine(ItemDirectoryPath, "index.json");
-
-    private const int MaxHashDistance = 8;
-    private const int MinCandidateGap = 4;
 
     public static async Task CollectAsync()
     {
@@ -51,19 +41,8 @@ internal static class Champions
             Directory.Delete(TempPath, true);
 
         Directory.CreateDirectory(ImagePath);
-        Directory.CreateDirectory(MappingPath);
-
-        var synergyReferences =
-            await LoadReferencesAsync(SynergyJsonPath);
-
         var itemIndex =
             await LoadItemIndexAsync();
-
-        var synergyCache =
-            new Dictionary<string, string>();
-
-        Console.WriteLine(
-            $"[INFO] 시너지 참조 데이터 {synergyReferences.Count}개 로드");
 
         Console.WriteLine(
             $"[INFO] 통합 아이템 목록 {itemIndex.Count}개 로드");
@@ -197,47 +176,6 @@ internal static class Champions
             var (dHash, pHash) =
                 ImageHash.Compute(filePath);
 
-            var synergyNodes = championArea.SelectNodes(
-                ".//span[contains(@class, 'flex items-center gap-1 text-white') " +
-                "and contains(@class, 'max-md:leading-5')]");
-
-            if (synergyNodes == null || synergyNodes.Count == 0)
-                throw new Exception(
-                    $"챔피언 시너지 탐색 실패: {name}");
-
-            var synergyIds = new List<string>();
-
-            foreach (var synergyNode in synergyNodes)
-            {
-                var synergyImage = synergyNode.SelectSingleNode(
-                    ".//img[@src]");
-
-                if (synergyImage == null)
-                    throw new Exception(
-                        $"시너지 이미지 탐색 실패: {name}");
-
-                var synergySource = HtmlEntity.DeEntitize(
-                    synergyImage.GetAttributeValue("src", "")).Trim();
-
-                if (string.IsNullOrWhiteSpace(synergySource))
-                    throw new Exception(
-                        $"시너지 이미지 주소 누락: {name}");
-
-                var synergyUrl = new Uri(
-                    new Uri(championUrl),
-                    synergySource);
-
-                var synergyId = await MatchImageAsync(
-                    client,
-                    synergyUrl,
-                    synergyReferences,
-                    synergyCache,
-                    $"{name} 시너지");
-
-                if (!synergyIds.Contains(synergyId))
-                    synergyIds.Add(synergyId);
-            }
-
             var recommendationNodes =
                 championDocument.DocumentNode.SelectNodes(
                     "//div[contains(concat(' ', normalize-space(@class), ' '), " +
@@ -341,7 +279,6 @@ internal static class Champions
                     ["dHash"] = dHash,
                     ["pHash"] = pHash
                 },
-                SynergyIds = synergyIds.ToArray(),
                 RecommendedItemIds = recommendedItemIds.ToArray(),
                 RecommendedBuilds = recommendedBuilds.ToArray()
             });
@@ -366,8 +303,6 @@ internal static class Champions
             JsonPath,
             JsonSerializer.Serialize(champions, options));
 
-        Directory.Delete(MappingPath, true);
-
         if (Directory.Exists(DirectoryPath))
             Directory.Move(DirectoryPath, backupPath);
 
@@ -388,148 +323,6 @@ internal static class Champions
 
         Console.WriteLine(
             $"[SUCCESS] 챔피언 {champions.Count}개 갱신 완료");
-    }
-
-    private static async Task<List<ReferenceData>> LoadReferencesAsync(
-        string jsonPath)
-    {
-        if (!File.Exists(jsonPath))
-            throw new Exception(
-                $"참조 JSON 파일을 찾을 수 없습니다: {jsonPath}");
-
-        var json = await File.ReadAllTextAsync(jsonPath);
-
-        using var document = JsonDocument.Parse(json);
-
-        var references = new List<ReferenceData>();
-        var collectedIds = new HashSet<string>();
-
-        foreach (var element in document.RootElement.EnumerateArray())
-        {
-            var id = element.GetProperty("id").GetString() ?? "";
-            var name = element.GetProperty("name").GetString() ?? "";
-
-            var hashes = element.GetProperty("hashes");
-
-            var dHash = hashes.GetProperty("dHash").GetString() ?? "";
-            var pHash = hashes.GetProperty("pHash").GetString() ?? "";
-
-            if (string.IsNullOrWhiteSpace(id) ||
-                string.IsNullOrWhiteSpace(name) ||
-                dHash.Length != 16 ||
-                pHash.Length != 16)
-                throw new Exception(
-                    $"잘못된 참조 데이터: {jsonPath} / {id}");
-
-            if (!collectedIds.Add(id))
-                throw new Exception(
-                    $"참조 데이터 ID 중복: {jsonPath} / {id}");
-
-            references.Add(new ReferenceData(
-                id,
-                name,
-                Convert.ToUInt64(dHash, 16),
-                Convert.ToUInt64(pHash, 16)
-            ));
-        }
-
-        if (references.Count == 0)
-            throw new Exception(
-                $"참조 데이터가 없습니다: {jsonPath}");
-
-        return references;
-    }
-
-    private static async Task<string> MatchImageAsync(
-        HttpClient client,
-        Uri imageUrl,
-        List<ReferenceData> references,
-        Dictionary<string, string> cache,
-        string context)
-    {
-        if (cache.TryGetValue(
-            imageUrl.AbsoluteUri,
-            out var cachedId))
-            return cachedId;
-
-        var tempId = Guid.NewGuid().ToString("N");
-
-        var filePath = await DownloadImageAsync(
-            client,
-            imageUrl,
-            MappingPath,
-            tempId);
-
-        try
-        {
-            var (dHash, pHash) =
-                ImageHash.Compute(filePath);
-
-            var detectedDHash =
-                Convert.ToUInt64(dHash, 16);
-
-            var detectedPHash =
-                Convert.ToUInt64(pHash, 16);
-
-            var candidates = references
-                .Select(reference => new
-                {
-                    Reference = reference,
-                    DDistance = BitOperations.PopCount(
-                        detectedDHash ^ reference.DHash),
-                    PDistance = BitOperations.PopCount(
-                        detectedPHash ^ reference.PHash)
-                })
-                .OrderBy(candidate =>
-                    candidate.DDistance + candidate.PDistance)
-                .ToList();
-
-            var best = candidates[0];
-
-            var bestDistance =
-                best.DDistance + best.PDistance;
-
-            var exactMatches = candidates.Count(candidate =>
-                candidate.DDistance == 0 &&
-                candidate.PDistance == 0);
-
-            if (exactMatches > 1)
-                throw new Exception(
-                    $"동일 해시를 가진 참조 데이터가 여러 개 존재: {context}");
-
-            if (exactMatches == 0)
-            {
-                if (best.DDistance > MaxHashDistance ||
-                    best.PDistance > MaxHashDistance)
-                    throw new Exception(
-                        $"이미지 해시 매핑 실패: {context} / " +
-                        $"최근접 후보={best.Reference.Name} / " +
-                        $"dHash 거리={best.DDistance} / " +
-                        $"pHash 거리={best.PDistance}");
-
-                if (candidates.Count > 1)
-                {
-                    var secondDistance =
-                        candidates[1].DDistance +
-                        candidates[1].PDistance;
-
-                    if (secondDistance - bestDistance < MinCandidateGap)
-                        throw new Exception(
-                            $"이미지 해시 매핑 후보 불명확: {context}");
-                }
-            }
-
-            cache.Add(
-                imageUrl.AbsoluteUri,
-                best.Reference.Id);
-
-            return best.Reference.Id;
-        }
-        finally
-        {
-            if (File.Exists(filePath))
-                File.Delete(filePath);
-        }
     }
 
     private static async Task<string> DownloadImageAsync(
@@ -751,13 +544,6 @@ internal static class Champions
         }
     }
 
-    private sealed record ReferenceData(
-        string Id,
-        string Name,
-        ulong DHash,
-        ulong PHash
-    );
-
     private sealed class ChampionData
     {
         public string Id { get; set; } = "";
@@ -767,7 +553,6 @@ internal static class Champions
 
         public Dictionary<string, string> Hashes { get; set; } = new();
 
-        public string[] SynergyIds { get; set; } = [];
         public string[] RecommendedItemIds { get; set; } = [];
         public string[][] RecommendedBuilds { get; set; } = [];
     }
