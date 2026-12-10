@@ -484,3 +484,5 @@ $RECYCLE.BIN/
 TFT-Data/
 TFT-Data-Temp/
 TFT-Data.zip
+
+*.html
