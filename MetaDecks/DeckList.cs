@@ -4,6 +4,9 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HtmlAgilityPack;
+using Svg.Skia;
+using SkiaSharp;
+using Tactical_Research.Modules;
 
 namespace Tactical_Research;
 
@@ -11,11 +14,12 @@ internal static class DeckList
 {
     private const string Url = "https://op.gg/ko/tft/meta-trends/comps";
     private const string CardXPath = "//div[@data-slot='card']//h2/a[starts-with(@href, '/ko/tft/meta-trends/comps?')]";
-    private const string PanelXPath = "//*[@role='tabpanel' and @data-slot='tabs-content'";
     private const string FlightMarker = "self.__next_f.push(";
 
     private static readonly string DataPath = "TFT-Data";
     private static readonly string OutputPath = Path.Combine(DataPath, "MetaDecks");
+    private static readonly Dictionary<string, JsonObject> UnmappedItems = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> UnmappedItemAliases = new(StringComparer.Ordinal);
 
     private static readonly JsonSerializerOptions Options = new()
     {
@@ -26,6 +30,8 @@ internal static class DeckList
 
     public static async Task CollectAsync()
     {
+        UnmappedItems.Clear();
+        UnmappedItemAliases.Clear();
         var references = await LoadReferencesAsync();
         using var client = new HttpClient();
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Tactical-Research/1.0");
@@ -38,7 +44,6 @@ internal static class DeckList
         var buildUp = new JsonArray();
         var itemPriority = new JsonArray();
         var recommendedAugments = new JsonArray();
-        var unavailableAugmentRecommendations = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var link in links)
         {
@@ -99,27 +104,24 @@ internal static class DeckList
             }
 
             var reportedMappings = new HashSet<(string, string)>();
-            var (augments, hasRecommendations) = ReadAugments(detail, data, guide, deckId);
-            if (!hasRecommendations)
-                unavailableAugmentRecommendations.Add(deckId);
-
             var overview = BuildDeckEntry(deckId, tier, listEntry, data, guide,
                 references, reportedMappings);
             var build = BuildBuildUpEntry(deckId, guide, references, reportedMappings);
             var items = BuildItemPriorityEntry(deckId, priorities, guide,
                 references, reportedMappings);
-            var normalizedAugments = NormalizeAugmentEntry(augments,
-                references, reportedMappings);
 
             deckList.Add(overview);
             buildUp.Add(build);
             itemPriority.Add(items);
-            recommendedAugments.Add(normalizedAugments);
             Console.WriteLine($"[PROGRESS] 메타 덱 {deckList.Count}개 수집: {deckId}");
         }
 
         if (deckList.Count == 0)
             throw new InvalidDataException("수집한 메타 덱이 없습니다.");
+
+        await RegisterUnmappedItemsAsync(client, references);
+        foreach (var output in new[] { deckList, buildUp, itemPriority, recommendedAugments })
+            ReplaceRegisteredItemReferences(output);
 
         await SaveAsync(new Dictionary<string, JsonArray>
         {
@@ -127,7 +129,7 @@ internal static class DeckList
             ["BuildUp.json"] = buildUp,
             ["ItemPriority.json"] = itemPriority,
             ["RecommendedAugments.json"] = recommendedAugments
-        }, unavailableAugmentRecommendations);
+        });
         Console.WriteLine($"[SUCCESS] 메타 덱 {deckList.Count}개 저장 완료");
     }
 
@@ -356,41 +358,6 @@ internal static class DeckList
         return values[index]!.DeepClone();
     }
 
-    private static (JsonObject Result, bool HasRecommendations) ReadAugments(
-        HtmlDocument document, JsonObject data, JsonObject guide, string deckId)
-    {
-        var panel = document.DocumentNode.SelectSingleNode(
-            PanelXPath + " and substring(@id, string-length(@id) - 8) = '-augments']");
-        var result = new JsonObject
-        {
-            ["deckId"] = deckId,
-            ["heroAugment"] = guide["conditions"]?["heroAugment"]?.DeepClone(),
-            ["heroAugmentData"] = guide["conditions"]?["heroAugmentData"]?.DeepClone(),
-            ["sourceHeroAugment"] = guide["conditions"]?["sourceHeroAugment"]?.DeepClone(),
-            ["timelineAugment"] = guide["performance"]?["timeline"]?["augment"]?.DeepClone()
-        };
-
-        foreach (var owner in new[] { guide, data })
-        {
-            foreach (var field in new[] { "recommendedAugments", "augmentRecommendations", "augments" })
-            {
-                if (owner[field] is not (JsonArray or JsonObject))
-                    continue;
-
-                result["recommendations"] = owner[field]!.DeepClone();
-                return (result, true);
-            }
-        }
-
-        if (panel is null || panel.Descendants("img").Any()
-            || panel.Descendants("table").Any()
-            || !string.IsNullOrWhiteSpace(HtmlEntity.DeEntitize(panel.InnerText)))
-            throw new InvalidDataException($"추천 증강체 패널 구조 확인 필요: {deckId}");
-
-        Console.WriteLine($"[WARNING] 상세 HTML에 추천 증강체 목록 없음: {deckId}");
-    return (result, false);
-    }
-
     private static JsonArray RequireArray(JsonObject obj, string field)
     {
         return obj[field] as JsonArray
@@ -404,8 +371,7 @@ internal static class DeckList
         {
             ("champion", Path.Combine("Roster", "Champions", "data.json")),
             ("item", Path.Combine("Items", "index.json")),
-            ("synergy", Path.Combine("Roster", "Synergy", "data.json")),
-            ("augment", Path.Combine("Augments", "data.json"))
+            ("synergy", Path.Combine("Roster", "Synergy", "data.json"))
         })
         {
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -441,7 +407,8 @@ internal static class DeckList
         var units = new JsonArray();
         foreach (var source in sourceUnits)
         {
-            var unit = NormalizeUnit(source, references, deckId, reported);
+            var unit = NormalizeUnit(source, references, deckId, reported,
+                fieldContext: "DeckList.units");
             var championId = unit["championId"] is JsonValue idValue
                 && idValue.TryGetValue<string>(out var id) ? id : null;
             var detailUnit = FindMatchingUnit(comp?["units"] as JsonArray, championId,
@@ -546,13 +513,16 @@ internal static class DeckList
         var componentIds = new JsonArray();
         if (guide["coreComponents"] is JsonArray components)
         {
-            foreach (var component in components.OfType<JsonObject>())
+            for (var index = 0; index < components.Count; index++)
             {
+                if (components[index] is not JsonObject component)
+                    continue;
                 var copies = component["copies"]?.GetValue<int>() ?? 1;
-                var itemId = MapReference(component["item"], "item", deckId, references, reported);
+                var itemId = MapReference(component["item"], "item", deckId, references, reported,
+                    $"BuildUp.coreComponents[{index}]");
                 if (itemId is null)
                     continue;
-                for (var index = 0; index < Math.Max(0, copies); index++)
+                for (var copyIndex = 0; copyIndex < Math.Max(0, copies); copyIndex++)
                     componentIds.Add(itemId?.DeepClone());
             }
         }
@@ -615,7 +585,7 @@ internal static class DeckList
             foreach (var category in new[] { "core", "important", "optional", "artifact", "radiant" })
             {
                 var ids = NormalizeItemRecommendations(priority[category] as JsonArray,
-                    deckId, references, reported);
+                    category, deckId, references, reported);
                 if (ids.Count > 0)
                     champion[category] = ids;
             }
@@ -628,7 +598,7 @@ internal static class DeckList
             ["champions"] = champions
         };
         var emblems = NormalizeDeckItems(guide["emblems"] as JsonArray, "item",
-            deckId, references, reported, true);
+            deckId, references, reported, true, "ItemPriority.emblems");
         if (emblems.Count > 0)
         {
             if (emblems.All(item => item is JsonValue))
@@ -637,7 +607,7 @@ internal static class DeckList
                 result["emblems"] = emblems;
         }
         var artifacts = NormalizeDeckItems(guide["artifacts"] as JsonArray, "item",
-            deckId, references, reported, false);
+            deckId, references, reported, false, "ItemPriority.artifacts");
         if (artifacts.Count > 0)
             result["artifactRecommendations"] = artifacts;
         return result;
@@ -657,7 +627,8 @@ internal static class DeckList
         {
             var units = new JsonArray();
             foreach (var unit in sourceUnits)
-                units.Add(NormalizeUnit(unit, references, deckId, reported, false));
+                units.Add(NormalizeUnit(unit, references, deckId, reported, false,
+                    "BuildUp.levels.units"));
             level["units"] = units;
         }
         else
@@ -670,7 +641,8 @@ internal static class DeckList
 
     private static JsonObject NormalizeUnit(
         JsonNode? source, Dictionary<string, HashSet<string>> references,
-        string deckId, HashSet<(string, string)> reported, bool includeEmptyItems = true)
+        string deckId, HashSet<(string, string)> reported, bool includeEmptyItems = true,
+        string fieldContext = "units")
     {
         var wrapper = source as JsonObject;
         var unit = wrapper?["unit"] as JsonObject ?? wrapper;
@@ -692,8 +664,9 @@ internal static class DeckList
         var radiantIds = new JsonArray();
         if ((unit?["items"] ?? wrapper?["items"]) is JsonArray items)
         {
-            foreach (var item in items)
+            for (var index = 0; index < items.Count; index++)
             {
+                var item = items[index];
                 var itemObject = item as JsonObject;
                 var reference = itemObject?["item"] ?? item;
                 var category = itemObject?["itemCategory"]?.GetValue<string>()
@@ -704,7 +677,10 @@ internal static class DeckList
                     "radiant" => radiantIds,
                     _ => itemIds
                 };
-                target.Add(MapReference(reference, "item", deckId, references, reported));
+                var itemId = MapReference(reference, "item", deckId, references, reported,
+                    $"{fieldContext}.items[{index}]");
+                if (itemId is not null)
+                    target.Add(itemId);
             }
         }
         if (includeEmptyItems || itemIds.Count > 0)
@@ -750,7 +726,7 @@ internal static class DeckList
             CopyScalar(entry, "level", variant["level"]);
             CopyScalar(entry, "role", variant["role"]);
             var units = NormalizeComposition(variant["units"] as JsonArray,
-                references, deckId, reported);
+                references, deckId, reported, "BuildUp.variants.units");
             if (units.Count > 0)
                 entry["units"] = units;
             var added = NormalizeReferenceArray(variant["addedUnits"] as JsonArray,
@@ -786,7 +762,7 @@ internal static class DeckList
                     var normalized = new JsonObject();
                     CopyScalar(normalized, "role", board["role"]);
                     var units = NormalizeComposition(board["units"] as JsonArray,
-                        references, deckId, reported);
+                        references, deckId, reported, "BuildUp.finishBoards.units");
                     if (units.Count > 0)
                         normalized["units"] = units;
                     if (normalized.Count > 0)
@@ -804,7 +780,7 @@ internal static class DeckList
 
     private static JsonArray NormalizeComposition(
         JsonArray? source, Dictionary<string, HashSet<string>> references,
-        string deckId, HashSet<(string, string)> reported)
+        string deckId, HashSet<(string, string)> reported, string fieldContext)
     {
         var result = new JsonArray();
         if (source is null)
@@ -813,7 +789,7 @@ internal static class DeckList
         foreach (var unit in source)
         {
             if (hasDetails)
-                result.Add(NormalizeUnit(unit, references, deckId, reported, false));
+                result.Add(NormalizeUnit(unit, references, deckId, reported, false, fieldContext));
             else
                 result.Add(MapReference(unit, "champion", deckId, references, reported));
         }
@@ -821,16 +797,18 @@ internal static class DeckList
     }
 
     private static JsonArray NormalizeItemRecommendations(
-        JsonArray? source, string deckId,
+        JsonArray? source, string category, string deckId,
         Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported)
     {
         var result = new JsonArray();
         if (source is null)
             return result;
-        foreach (var value in source)
+        for (var index = 0; index < source.Count; index++)
         {
+            var value = source[index];
             var item = MapReference(value is JsonObject obj ? obj["item"] ?? value : value,
-                "item", deckId, references, reported);
+                "item", deckId, references, reported,
+                $"ItemPriority.champions.{category}[{index}]");
             if (item is not null)
                 result.Add(item);
         }
@@ -840,21 +818,27 @@ internal static class DeckList
     private static JsonArray NormalizeDeckItems(
         JsonArray? source, string kind, string deckId,
         Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported,
-        bool includeWearers)
+        bool includeWearers, string fieldContext)
     {
         var result = new JsonArray();
         if (source is null)
             return result;
-        foreach (var recommendation in source.OfType<JsonObject>())
+        for (var recommendationIndex = 0; recommendationIndex < source.Count; recommendationIndex++)
         {
+            if (source[recommendationIndex] is not JsonObject recommendation)
+                continue;
             var items = recommendation["items"] as JsonArray;
             if (items is null)
                 items = new JsonArray(recommendation["item"]?.DeepClone());
-            foreach (var item in items)
+            for (var itemIndex = 0; itemIndex < items.Count; itemIndex++)
             {
+                var item = items[itemIndex];
                 if (item is null)
                     continue;
-                var itemId = MapReference(item, kind, deckId, references, reported);
+                var itemId = MapReference(item, kind, deckId, references, reported,
+                    $"{fieldContext}[{recommendationIndex}].items[{itemIndex}]");
+                if (itemId is null)
+                    continue;
                 if (includeWearers && recommendation["wearers"] is JsonArray wearers)
                 {
                     var championIds = NormalizeReferenceArray(wearers, "champion",
@@ -921,83 +905,6 @@ internal static class DeckList
         return result;
     }
 
-    private static JsonNode? NormalizeAugmentRecommendations(
-        JsonNode? source, string deckId, Dictionary<string, HashSet<string>> references,
-        HashSet<(string, string)> reported)
-    {
-        if (source is JsonArray array)
-        {
-            var result = new JsonArray();
-            foreach (var item in array)
-            {
-                var normalized = NormalizeMeaningfulNode(item, "augment", references, deckId, reported);
-                if (normalized is not null)
-                    result.Add(normalized);
-            }
-            return result;
-        }
-        if (source is JsonObject obj && IsReferenceObject(obj))
-            return new JsonArray(MapReference(obj, "augment", deckId, references, reported));
-        if (source is JsonObject categories)
-        {
-            var result = new JsonObject();
-            foreach (var (name, value) in categories)
-            {
-                var normalized = NormalizeMeaningfulNode(value, "augment", references, deckId, reported);
-                if (normalized is not null)
-                    result[name] = normalized;
-            }
-            return result.Count == 0 ? null : result;
-        }
-        return null;
-    }
-
-    private static JsonObject NormalizeAugmentEntry(
-        JsonObject source, Dictionary<string, HashSet<string>> references,
-        HashSet<(string, string)> reported)
-    {
-        var deckId = source["deckId"]!.GetValue<string>();
-        var result = new JsonObject { ["deckId"] = deckId };
-        var recommendations = NormalizeAugmentRecommendations(source["recommendations"],
-            deckId, references, reported);
-        if (recommendations is JsonArray augmentIds && augmentIds.Count > 0
-            && augmentIds.All(IsIdentifierResult))
-            result["augmentIds"] = augmentIds;
-        else if (recommendations is JsonObject { Count: > 0 } or JsonArray { Count: > 0 })
-            result["recommendations"] = recommendations;
-
-        var heroAugments = new JsonArray();
-        foreach (var field in new[] { "heroAugment", "heroAugmentData", "sourceHeroAugment" })
-        {
-            var value = source[field];
-            if (value is null)
-                continue;
-            var normalized = NormalizeMeaningfulNode(value, "augment", references, deckId, reported);
-            if (normalized is not null && !heroAugments.Any(existing => existing?.ToJsonString() == normalized.ToJsonString()))
-                heroAugments.Add(normalized);
-        }
-        if (heroAugments.Count > 0)
-        {
-            if (heroAugments.All(IsIdentifierResult))
-                result["heroAugmentIds"] = heroAugments;
-            else
-                result["heroAugmentRequirements"] = heroAugments;
-        }
-
-        if (source["timelineAugment"] is JsonObject timeline)
-        {
-            var normalized = new JsonObject();
-            CopyScalar(normalized, "kind", timeline["kind"]);
-            if (timeline["key"] is JsonNode key)
-                normalized["augmentId"] = MapReference(key, "augment", deckId, references, reported);
-            foreach (var field in new[] { "stage", "level" })
-                CopyScalar(normalized, field, timeline[field]);
-            if (normalized.Count > 0)
-                result["timelineCondition"] = normalized;
-        }
-        return result;
-    }
-
     private static JsonNode? NormalizeMeaningfulNode(
         JsonNode? source, string? kind, Dictionary<string, HashSet<string>> references,
         string deckId, HashSet<(string, string)> reported)
@@ -1042,10 +949,12 @@ internal static class DeckList
 
     private static JsonNode? MapReference(
         JsonNode? source, string kind, string deckId,
-        Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported)
+        Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported,
+        string? fieldContext = null)
     {
         if (source is null)
             return null;
+        var sourceElement = source.DeepClone();
         if (source is JsonObject wrapper)
         {
             var nested = kind switch
@@ -1053,7 +962,6 @@ internal static class DeckList
                 "champion" => wrapper["unit"] ?? wrapper["champion"],
                 "item" => wrapper["item"],
                 "synergy" => wrapper["trait"],
-                "augment" => wrapper["augment"],
                 _ => null
             };
             if (nested is not null)
@@ -1061,30 +969,287 @@ internal static class DeckList
         }
         var ids = references[kind];
         string? key = null;
+        string? existingMappedId = null;
         string? image = null;
         if (source is JsonValue value && value.TryGetValue<string>(out var text))
             key = text;
         else if (source is JsonObject obj)
         {
-            key = ReadString(obj, "mappedId") ?? ReadString(obj, "key") ?? ReadString(obj, "id");
+            existingMappedId = ReadString(obj, "mappedId");
+            key = ReadString(obj, "key") ?? ReadString(obj, "id");
             image = ReadString(obj, "imageUrl") ?? ReadString(obj, "tileImageUrl");
         }
 
         var fileName = Uri.TryCreate(image, UriKind.Absolute, out var uri)
             ? Uri.UnescapeDataString(Path.GetFileNameWithoutExtension(uri.AbsolutePath)) : null;
-        var mappedId = MatchReference(key, ids) ?? MatchReference(fileName, ids);
+        var mappedId = MatchReference(existingMappedId, ids)
+            ?? MatchReference(key, ids)
+            ?? MatchReference(fileName, ids);
         if (mappedId is null && kind == "champion" && key is not null)
             mappedId = MatchChampionKey(key, ids);
         if (mappedId is not null)
             return JsonValue.Create(mappedId)!;
 
-        var sourceId = key ?? fileName ?? image ?? source?.ToJsonString() ?? "(empty)";
-        if (reported.Add((kind, sourceId)))
+        var sourceId = key ?? existingMappedId ?? fileName ?? image ?? source?.ToJsonString() ?? "(empty)";
+        if (kind == "item")
+            QueueUnmappedItem(sourceElement, key, existingMappedId, fileName, image, sourceId);
+        var reportKey = $"{sourceId}|{fieldContext}|{sourceElement?.ToJsonString()}";
+        if (reported.Add((kind, reportKey)))
         {
             var reason = ids.Count == 0 ? "참조 데이터 없음" : "일치하는 ID 또는 이미지 파일명 없음";
-            Console.WriteLine($"[WARNING] 메타 덱 식별자 매핑 실패: {deckId} / {kind} / {sourceId} / {reason}");
+            var sourceDetails = BuildReferenceFailureDetails(sourceElement, key, image);
+            var context = string.IsNullOrWhiteSpace(fieldContext) ? "미지정 위치" : fieldContext;
+            Console.WriteLine($"[WARNING] 메타 덱 식별자 매핑 실패: deckId={deckId}; type={kind}; "
+                + $"sourceId={sourceId}; reason={reason}; field={context}; {sourceDetails}");
         }
         return new JsonObject { ["unmappedSourceId"] = sourceId };
+    }
+
+    private static void QueueUnmappedItem(
+        JsonNode? source, string? key, string? mappedId, string? imageId,
+        string? imageUrl, string sourceId)
+    {
+        if (source is not JsonObject item || string.IsNullOrWhiteSpace(imageId)
+            || string.IsNullOrWhiteSpace(imageUrl)
+            || string.IsNullOrWhiteSpace(ReadString(item, "name")))
+            return;
+
+        if (!IsValidItemId(imageId))
+            return;
+
+        if (!UnmappedItems.TryGetValue(imageId, out var existing))
+            UnmappedItems.Add(imageId, item.DeepClone().AsObject());
+        else if (!string.Equals(ReadString(existing, "imageUrl") ?? ReadString(existing, "tileImageUrl"),
+            imageUrl, StringComparison.Ordinal))
+            return;
+
+        foreach (var alias in new[] { sourceId, key, mappedId, imageId })
+        {
+            if (string.IsNullOrWhiteSpace(alias))
+                continue;
+            if (!UnmappedItemAliases.TryGetValue(alias, out var registeredId))
+                UnmappedItemAliases.Add(alias, imageId);
+            else if (!string.Equals(registeredId, imageId, StringComparison.Ordinal))
+                Console.WriteLine($"[WARNING] 미매핑 아이템 별칭 충돌: alias={alias}; first={registeredId}; next={imageId}");
+        }
+    }
+
+    private static async Task RegisterUnmappedItemsAsync(
+        HttpClient client, Dictionary<string, HashSet<string>> references)
+    {
+        if (UnmappedItems.Count == 0)
+            return;
+
+        var itemsPath = Path.Combine(DataPath, "Items");
+        var combinationsPath = Path.Combine(itemsPath, "Combination", "Combinations.json");
+        var indexPath = Path.Combine(itemsPath, "index.json");
+        var combinations = JsonNode.Parse(await File.ReadAllTextAsync(combinationsPath))?.AsArray()
+            ?? throw new InvalidDataException($"조합 아이템 배열 누락: {combinationsPath}");
+        var index = JsonNode.Parse(await File.ReadAllTextAsync(indexPath))?.AsArray()
+            ?? throw new InvalidDataException($"통합 아이템 배열 누락: {indexPath}");
+        var imagesPath = Path.Combine(itemsPath, "Combination", "Images");
+        Directory.CreateDirectory(imagesPath);
+        var registered = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var (id, source) in UnmappedItems)
+        {
+            var existingItem = combinations.OfType<JsonObject>()
+                .FirstOrDefault(entry => ReadString(entry, "id") == id);
+            var existingIndex = index.OfType<JsonObject>()
+                .FirstOrDefault(entry => ReadString(entry, "id") == id);
+            if (existingIndex is not null && ReadString(existingIndex, "type") != "combination")
+            {
+                Console.WriteLine($"[WARNING] 미매핑 아이템 등록 ID 충돌: id={id}; type={ReadString(existingIndex, "type")}; element={source.ToJsonString()}");
+                continue;
+            }
+
+            JsonObject itemData;
+            if (existingItem is not null)
+            {
+                itemData = existingItem;
+            }
+            else
+            {
+                var name = ReadString(source, "name")!;
+                var image = ReadString(source, "imageUrl") ?? ReadString(source, "tileImageUrl")!;
+                var imageUrl = Uri.TryCreate(image, UriKind.Absolute, out var absolute)
+                    ? absolute : new Uri(new Uri(Url), image);
+                var (relativeImage, hashes) = await SaveUnmappedItemImageAsync(client, id, imageUrl, imagesPath);
+                itemData = new JsonObject
+                {
+                    ["id"] = id,
+                    ["name"] = name,
+                    ["image"] = relativeImage,
+                    ["hashes"] = new JsonObject
+                    {
+                        ["dHash"] = hashes.DHash,
+                        ["pHash"] = hashes.PHash
+                    },
+                    ["componentIds"] = new JsonArray()
+                };
+                combinations.Add(itemData);
+            }
+
+            var hashesNode = itemData["hashes"] as JsonObject
+                ?? throw new InvalidDataException($"미매핑 아이템 해시 누락: {id}");
+            if (existingIndex is null)
+            {
+                index.Add(new JsonObject
+                {
+                    ["id"] = id,
+                    ["type"] = "combination",
+                    ["dataPath"] = "Combination/Combinations.json",
+                    ["hashes"] = hashesNode.DeepClone()
+                });
+            }
+
+            references["item"].Add(id);
+            registered.Add(id);
+            Console.WriteLine($"[SUCCESS] 미매핑 아이템 등록: {nameForLog(source)} / {id}");
+        }
+
+        if (registered.Count == 0)
+            return;
+
+        await WriteJsonAtomicallyAsync(combinationsPath, combinations);
+        await WriteJsonAtomicallyAsync(indexPath, index);
+    }
+
+    private static async Task<(string Image, (string DHash, string PHash) Hashes)> SaveUnmappedItemImageAsync(
+        HttpClient client, string id, Uri imageUrl, string imagesPath)
+    {
+        if (imageUrl.Scheme is not ("http" or "https"))
+            throw new InvalidDataException($"지원하지 않는 미매핑 아이템 이미지 URL: {imageUrl}");
+
+        using var response = await client.GetAsync(imageUrl);
+        response.EnsureSuccessStatusCode();
+        var imageBytes = await response.Content.ReadAsByteArrayAsync();
+        var contentType = response.Content.Headers.ContentType?.MediaType;
+        var extension = Path.GetExtension(imageUrl.AbsolutePath).ToLowerInvariant();
+        var isSvg = extension == ".svg" || contentType == "image/svg+xml";
+        extension = isSvg ? ".png" : contentType switch
+        {
+            "image/png" => ".png",
+            "image/jpeg" => ".jpg",
+            "image/webp" => ".webp",
+            "image/gif" => ".gif",
+            "image/bmp" => ".bmp",
+            "image/tiff" => ".tiff",
+            "image/avif" => ".avif",
+            "image/x-icon" or "image/vnd.microsoft.icon" => ".ico",
+            "image/heic" => ".heic",
+            "image/heif" => ".heif",
+            _ => string.IsNullOrEmpty(extension) ? ".img" : extension
+        };
+
+        var fileName = id + extension;
+        var filePath = Path.Combine(imagesPath, fileName);
+        if (isSvg)
+        {
+            using var stream = new MemoryStream(imageBytes);
+            using var svg = new SKSvg();
+            if (svg.Load(stream) is null)
+                throw new InvalidDataException($"미매핑 아이템 SVG 로드 실패: {imageUrl}");
+            svg.Save(filePath, SKColors.Transparent, SKEncodedImageFormat.Png, 100, 1f, 1f);
+        }
+        else
+        {
+            await File.WriteAllBytesAsync(filePath, imageBytes);
+        }
+
+        if (!File.Exists(filePath) || new FileInfo(filePath).Length == 0)
+            throw new InvalidDataException($"미매핑 아이템 이미지 저장 실패: {imageUrl}");
+
+        return ($"Images/{fileName}", ImageHash.Compute(filePath));
+    }
+
+    private static async Task WriteJsonAtomicallyAsync(string path, JsonArray content)
+    {
+        var tempPath = path + ".tmp";
+        await File.WriteAllTextAsync(tempPath, content.ToJsonString(Options));
+        File.Move(tempPath, path, true);
+    }
+
+    private static bool IsValidItemId(string id)
+    {
+        return !string.IsNullOrWhiteSpace(id) && id is not ("." or "..")
+            && id.IndexOfAny("<>:\"/\\|?*".ToCharArray()) < 0
+            && !id.Any(char.IsControl);
+    }
+
+    private static string nameForLog(JsonObject item)
+    {
+        return ReadString(item, "name") ?? "(이름 없음)";
+    }
+
+    private static void ReplaceRegisteredItemReferences(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var field in obj.Select(property => property.Key).ToArray())
+            {
+                var value = obj[field];
+                if (field == "unmappedSourceId" && value is JsonValue sourceValue
+                    && sourceValue.TryGetValue<string>(out var sourceId)
+                    && UnmappedItemAliases.TryGetValue(sourceId, out var itemId))
+                {
+                    obj[field] = itemId;
+                }
+                else if (value is JsonObject { Count: 1 } marker
+                    && marker["unmappedSourceId"] is JsonValue markerValue
+                    && markerValue.TryGetValue<string>(out var markerId)
+                    && UnmappedItemAliases.TryGetValue(markerId, out itemId))
+                {
+                    obj[field] = itemId;
+                }
+                else
+                {
+                    ReplaceRegisteredItemReferences(value);
+                }
+            }
+        }
+        else if (node is JsonArray array)
+        {
+            for (var index = 0; index < array.Count; index++)
+            {
+                if (array[index] is JsonObject { Count: 1 } marker
+                    && marker["unmappedSourceId"] is JsonValue markerValue
+                    && markerValue.TryGetValue<string>(out var markerId)
+                    && UnmappedItemAliases.TryGetValue(markerId, out var itemId))
+                    array[index] = itemId;
+                else
+                    ReplaceRegisteredItemReferences(array[index]);
+            }
+        }
+    }
+
+    private static string BuildReferenceFailureDetails(JsonNode? source, string? identifier, string? imageUrl)
+    {
+        var details = new List<string>();
+        if (source is JsonObject obj)
+        {
+            AddDetail(details, "name", ReadString(obj, "name"));
+            AddDetail(details, "key", ReadString(obj, "key"));
+            AddDetail(details, "id", ReadString(obj, "id"));
+            AddDetail(details, "mappedId", ReadString(obj, "mappedId"));
+            AddDetail(details, "category", ReadString(obj, "category"));
+            AddDetail(details, "itemCategory", ReadString(obj, "itemCategory"));
+            AddDetail(details, "imageUrl", ReadString(obj, "imageUrl") ?? imageUrl);
+            AddDetail(details, "tileImageUrl", ReadString(obj, "tileImageUrl"));
+            if (obj["components"] is JsonArray components)
+                details.Add($"components={components.ToJsonString()}");
+            if (obj["componentItems"] is JsonArray componentItems)
+                details.Add($"componentItems={componentItems.ToJsonString()}");
+        }
+        AddDetail(details, "identifier", identifier);
+        details.Add($"element={source?.ToJsonString() ?? "null"}");
+        return string.Join("; ", details);
+    }
+
+    private static void AddDetail(List<string> details, string name, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+            details.Add($"{name}={value}");
     }
 
     private static string? MatchReference(string? candidate, HashSet<string> ids)
@@ -1128,12 +1293,6 @@ internal static class DeckList
             || obj.ContainsKey("id") || obj.ContainsKey("imageUrl") || obj.ContainsKey("tileImageUrl");
     }
 
-    private static bool IsIdentifierResult(JsonNode? node)
-    {
-        return node is JsonValue
-            || node is JsonObject { Count: 1 } obj && obj.ContainsKey("unmappedSourceId");
-    }
-
     private static bool UnitHasDetails(JsonNode? source)
     {
         var unit = source as JsonObject;
@@ -1152,8 +1311,6 @@ internal static class DeckList
             "unit" or "champion" or "wearers" or "addedUnits" or "removedUnits" or "bottleneckUnit" => "champion",
             "item" or "items" or "emblem" or "artifacts" or "artifact" or "components" => "item",
             "trait" or "traits" or "synergy" or "synergies" => "synergy",
-            "recommendations" or "augment" or "augments" or "heroAugment" or "heroAugmentData"
-                or "sourceHeroAugment" or "timelineAugment" => "augment",
             _ => null
         };
     }
@@ -1188,28 +1345,12 @@ internal static class DeckList
         return string.Concat(name.Where(char.IsLetterOrDigit)).ToLowerInvariant();
     }
 
-    private static async Task SaveAsync(
-        Dictionary<string, JsonArray> outputs, HashSet<string> unavailableAugmentRecommendations)
+    private static async Task SaveAsync(Dictionary<string, JsonArray> outputs)
     {
         Directory.CreateDirectory(DataPath);
         var backup = OutputPath + "-Backup";
         if (Directory.Exists(backup))
             throw new IOException($"메타 덱 백업 폴더가 남아 있음: {backup}");
-
-        const string augmentFile = "RecommendedAugments.json";
-        var previousAugmentsPath = Path.Combine(OutputPath, augmentFile);
-        if (File.Exists(previousAugmentsPath))
-        {
-            if (unavailableAugmentRecommendations.Count > 0
-                && JsonNode.Parse(await File.ReadAllTextAsync(previousAugmentsPath)) is JsonArray previous
-                && previous.OfType<JsonObject>().Any(entry =>
-                    (entry["recommendations"] is JsonArray { Count: > 0 }
-                        or JsonObject { Count: > 0 }
-                        || entry["augmentIds"] is JsonArray { Count: > 0 })
-                    && entry["deckId"]?.GetValue<string>() is { } id
-                    && unavailableAugmentRecommendations.Contains(id)))
-                throw new InvalidDataException("기존 추천 증강체가 있는 덱의 추천 목록이 HTML에 없어 갱신 중단");
-        }
 
         var stagePath = OutputPath + "-Temp-" + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(stagePath);
