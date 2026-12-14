@@ -12,34 +12,16 @@ internal static class ChampionPosition
     private const string Origin = "https://op.gg";
     private const string ChampionPath = "/ko/tft/meta-trends/champion/";
     private const string ListUrl = Origin + "/ko/tft/meta-trends/champion?region=kr";
-    private const string ChunkDirectory = "/app-router/_next/static/chunks/";
-    private const string ChunkPrefix = "https://s-stats-platform-cdn.op.gg" + ChunkDirectory;
-    private const string PositionAction = "getTftStatsPositionDataAction";
-    private const string CompsAction = "getTftStatsCompsDataAction";
     private const string FlightMediaType = "text/x-component";
     private const int Columns = 7;
     private const int Rows = 4;
-    private const string JsonStringPattern = """
-        "(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"
-        """;
 
-    private static readonly Regex FlightPush = new(
-        @"(?:^|;)\s*self\.__next_f\.push\(\s*\[\s*(?<type>[13])\s*,\s*(?<value>" +
-        JsonStringPattern + @")\s*\]\s*\)", RegexOptions.CultureInvariant);
-    private static readonly Regex FlightString = new(
-        JsonStringPattern, RegexOptions.CultureInvariant);
-    private static readonly Regex ChunkPath = new(
-        @"\A(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+\.js\z",
-        RegexOptions.CultureInvariant);
-    private static readonly Regex ActionReference = new(
-        """
-        \bcreateServerReference(?:\s*\))?\s*\(\s*["'](?<id>[0-9a-fA-F]{40,})["']\s*,\s*(?:[\w$]+\.)?callServer\s*,\s*(?:void\s+0|undefined|null)\s*,\s*(?:(?:[\w$]+\.)?findSourceMapURL|void\s+0|undefined|null)\s*,\s*["'](?<name>getTftStatsPositionDataAction|getTftStatsCompsDataAction)["']\s*\)
-        """, RegexOptions.CultureInvariant);
     private static readonly Regex FlightReference = new(
         @"\A\$@?(?<id>[0-9a-fA-F]+)\z", RegexOptions.CultureInvariant);
 
     public static async Task CollectAsync()
     {
+        var actionId = await LoadActionIdAsync();
         using var client = new HttpClient(new HttpClientHandler
         {
             AllowAutoRedirect = false,
@@ -53,9 +35,6 @@ internal static class ChampionPosition
         if (champions.Count == 0)
             throw new InvalidDataException("챔피언 상세 경로를 찾을 수 없다.");
 
-        var discoveryUrl = champions[0].PositionUrl;
-        var actionId = await DiscoverActionAsync(client, discoveryUrl);
-        var rediscovered = false;
         var collected = new List<ChampionPositions>();
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -67,16 +46,6 @@ internal static class ChampionPosition
             {
                 var id = await GetChampionIdAsync(client, champion);
                 var flight = await RequestPositionsAsync(client, champion, actionId);
-                if (flight == null && !rediscovered)
-                {
-                    rediscovered = true;
-                    actionId = await DiscoverActionAsync(client, discoveryUrl);
-                    flight = await RequestPositionsAsync(client, champion, actionId);
-                }
-
-                if (flight == null)
-                    throw new InvalidDataException("서버가 배치 Action ID를 거부했다.");
-
                 var positions = ParsePositions(flight, champion.Key);
                 if (!ids.Add(id))
                     throw new InvalidDataException($"이미지 파일명 기반 ID가 중복됐다 ({id}).");
@@ -185,93 +154,28 @@ internal static class ChampionPosition
         return id;
     }
 
-    private static async Task<string> DiscoverActionAsync(HttpClient client, Uri positionUrl)
+    private static async Task<string> LoadActionIdAsync()
     {
-        List<Uri> chunks;
         try
         {
-            var html = await client.GetStringAsync(positionUrl);
-            Console.WriteLine($"[INFO] 배치 Action 탐색용 GET 성공 ({positionUrl})");
-            chunks = GetChunkUrls(html);
+            var json = await File.ReadAllTextAsync(NextAction.OutputPath);
+            var actions = JsonSerializer.Deserialize<Dictionary<string, string?>>(json);
+            if (actions == null || !actions.TryGetValue(NextAction.PositionAction, out var actionId))
+                throw new InvalidDataException($"{NextAction.PositionAction} 항목이 없다.");
+            if (actionId == null || actionId.Length < 40 || !actionId.All(Uri.IsHexDigit))
+                throw new InvalidDataException($"{NextAction.PositionAction} ID 형식이 올바르지 않다.");
+
+            return actionId;
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
-            or JsonException or FormatException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or JsonException or InvalidDataException)
         {
-            Console.WriteLine($"[ERROR] 배치 Action ID 탐색 실패 ({ex.Message})");
-            throw new InvalidOperationException("배치 Action 탐색용 Flight를 읽을 수 없다.", ex);
+            Console.WriteLine($"[ERROR] 배치 Action ID 로드 실패 ({NextAction.OutputPath}, {ex.Message})");
+            throw;
         }
-
-        Console.WriteLine($"[INFO] 허용된 JavaScript URL {chunks.Count}개");
-        foreach (var url in chunks)
-        {
-            Console.WriteLine($"[INFO] JavaScript 검사 ({url})");
-            string script;
-            try
-            {
-                script = await client.GetStringAsync(url);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
-            {
-                Console.WriteLine($"[WARNING] JavaScript GET 실패 ({url}) ({ex.Message})");
-                continue;
-            }
-
-            var references = ActionReference.Matches(script);
-            var comps = references.FirstOrDefault(match => match.Groups["name"].Value == CompsAction);
-            if (comps != null)
-                Console.WriteLine($"[INFO] {CompsAction} ID 추출 성공 ({url})");
-
-            var position = references.FirstOrDefault(match => match.Groups["name"].Value == PositionAction);
-            if (position != null)
-            {
-                Console.WriteLine($"[SUCCESS] {PositionAction} ID 추출 성공 ({url})");
-                return position.Groups["id"].Value;
-            }
-        }
-
-        Console.WriteLine($"[ERROR] {PositionAction} ID 추출 실패");
-        throw new InvalidOperationException($"허용된 JavaScript에서 {PositionAction} 등록을 찾을 수 없다.");
     }
 
-    private static List<Uri> GetChunkUrls(string html)
-    {
-        var document = new HtmlDocument();
-        document.LoadHtml(html);
-        var scripts = document.DocumentNode.SelectNodes("//script[not(@src)]");
-        var urls = new List<Uri>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        if (scripts == null)
-            return urls;
-
-        using var flight = new MemoryStream();
-        foreach (var script in scripts)
-        {
-            foreach (Match push in FlightPush.Matches(script.InnerHtml))
-            {
-                var segment = JsonSerializer.Deserialize<string>(push.Groups["value"].Value)!;
-                var bytes = push.Groups["type"].Value == "1"
-                    ? Encoding.UTF8.GetBytes(segment)
-                    : Convert.FromBase64String(segment);
-                flight.Write(bytes);
-            }
-        }
-
-        foreach (Match token in FlightString.Matches(Encoding.UTF8.GetString(flight.ToArray())))
-        {
-            var url = JsonSerializer.Deserialize<string>(token.Value)!;
-            if (!url.StartsWith(ChunkPrefix, StringComparison.Ordinal) ||
-                !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.AbsoluteUri != url ||
-                uri.Fragment.Length != 0 ||
-                !ChunkPath.IsMatch(uri.AbsolutePath[ChunkDirectory.Length..]) || !seen.Add(url))
-                continue;
-
-            urls.Add(uri);
-        }
-
-        return urls;
-    }
-
-    private static async Task<string?> RequestPositionsAsync(
+    private static async Task<string> RequestPositionsAsync(
         HttpClient client, Champion champion, string actionId)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, champion.PositionUrl);
@@ -291,8 +195,9 @@ internal static class ChampionPosition
              (flight.Trim().Equals("Server action not found.", StringComparison.OrdinalIgnoreCase) ||
               flight.StartsWith("Failed to find Server Action ", StringComparison.OrdinalIgnoreCase))))
         {
-            Console.WriteLine($"[WARNING] {champion.Key} 배치 Action ID 거부 (HTTP {(int)response.StatusCode})");
-            return null;
+            var message = $"{champion.Key} 배치 Action ID 거부 (HTTP {(int)response.StatusCode})";
+            Console.WriteLine($"[ERROR] {message}");
+            throw new InvalidOperationException(message);
         }
 
         response.EnsureSuccessStatusCode();

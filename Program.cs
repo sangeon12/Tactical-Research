@@ -35,12 +35,13 @@ internal static class Program
     private static async Task CollectDataAsync()
     {
         Console.WriteLine("[INFO] 데이터 수집 시작");
-    
+
+        await NextAction.CollectAsync();
         await Items.CollectAsync();
         await Roster.CollectAsync();
-        await Items.CollectCompatibilityAsync();
-        await Augments.CollectAsync();
-        await GameRules.CollectAsync();
-        await MetaDecks.CollectAsync();
+        //await Items.CollectCompatibilityAsync();
+        //await Augments.CollectAsync();
+        //await GameRules.CollectAsync();
+        //await MetaDecks.CollectAsync();
     }
 }
