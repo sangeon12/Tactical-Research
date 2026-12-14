@@ -12,14 +12,18 @@ namespace Tactical_Research;
 
 internal static class DeckList
 {
-    private const string Url = "https://op.gg/ko/tft/meta-trends/comps";
-    private const string CardXPath = "//div[@data-slot='card']//h2/a[starts-with(@href, '/ko/tft/meta-trends/comps?')]";
+    private const string Url = "https://op.gg/ko/tft/meta-trends/comps?region=kr";
+    private const string CardXPath = "//div[@data-slot='card']//h2/a[starts-with(@href, '/ko/tft/meta-trends/comps')]";
     private const string FlightMarker = "self.__next_f.push(";
+    private const string BoardActionName = "getTftCompBuildUpAction";
+    private const string AugmentActionName = "getTftCompAugmentTiersAction";
+    private const string RouterStateTree = "%5B%22%22%2C%7B%22children%22%3A%5B%5B%22lang%22%2C%22ko%22%2C%22d%22%2Cnull%5D%2C%7B%22children%22%3A%5B%22tft%22%2C%7B%22children%22%3A%5B%22meta-trends%22%2C%7B%22children%22%3A%5B%22comps%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C16%5D";
 
     private static readonly string DataPath = "TFT-Data";
     private static readonly string OutputPath = Path.Combine(DataPath, "MetaDecks");
     private static readonly Dictionary<string, JsonObject> UnmappedItems = new(StringComparer.Ordinal);
     private static readonly Dictionary<string, string> UnmappedItemAliases = new(StringComparer.Ordinal);
+    private static HttpClient? _requestClient;
 
     private static readonly JsonSerializerOptions Options = new()
     {
@@ -32,9 +36,14 @@ internal static class DeckList
     {
         UnmappedItems.Clear();
         UnmappedItemAliases.Clear();
-        var references = await LoadReferencesAsync();
+        var (references, itemTypes) = await LoadReferencesAsync();
+        var actionIds = await LoadDeckActionIdsAsync();
+        if (!actionIds.TryGetValue(BoardActionName, out var boardActionId)
+            || !actionIds.TryGetValue(AugmentActionName, out var augmentActionId))
+            throw new InvalidDataException("메타 덱 POST에 필요한 Next-Action ID를 읽을 수 없다.");
         using var client = new HttpClient();
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Tactical-Research/1.0");
+        _requestClient = client;
 
         var list = await DownloadAsync(client, Url);
         var links = list.DocumentNode.SelectNodes(CardXPath)
@@ -51,7 +60,18 @@ internal static class DeckList
             if (deckId is null || !ids.Add(deckId))
                 continue;
 
-            var detail = await DownloadAsync(client, $"{Url}?deckId={Uri.EscapeDataString(deckId)}");
+            var detail = await DownloadAsync(client, $"{Url}&deckId={Uri.EscapeDataString(deckId)}");
+            string payload;
+            try
+            {
+                payload = BuildBoardPositionPayload(detail, deckId);
+                Console.WriteLine($"[SUCCESS] 배치 payload 생성 ({deckId})");
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException($"메타 덱 요청 payload 추출 실패 ({deckId}, {ex.Message})", ex);
+            }
+
             var props = ReadFlight(detail, out var detailRows);
             var initialDetail = Resolve(props["initialDetail"], detailRows) as JsonObject;
             var data = initialDetail?["data"] as JsonObject
@@ -109,10 +129,15 @@ internal static class DeckList
             var build = BuildBuildUpEntry(deckId, guide, references, reportedMappings);
             var items = BuildItemPriorityEntry(deckId, priorities, guide,
                 references, reportedMappings);
+            var (boardData, boardRows) = await RequestDeckActionAsync("배치", deckId, boardActionId, payload);
+            build["levelBoards"] = NormalizeLevelBoards(boardData, boardRows, references, itemTypes, deckId, reportedMappings);
+            var (augmentData, augmentRows) = await RequestDeckActionAsync("추천 증강체", deckId, augmentActionId, payload);
+            var augments = NormalizeRecommendedAugments(augmentData, augmentRows, references, deckId, reportedMappings);
 
             deckList.Add(overview);
             buildUp.Add(build);
             itemPriority.Add(items);
+            recommendedAugments.Add(augments);
             Console.WriteLine($"[PROGRESS] 메타 덱 {deckList.Count}개 수집: {deckId}");
         }
 
@@ -120,7 +145,7 @@ internal static class DeckList
             throw new InvalidDataException("수집한 메타 덱이 없습니다.");
 
         await RegisterUnmappedItemsAsync(client, references);
-        foreach (var output in new[] { deckList, buildUp, itemPriority, recommendedAugments })
+        foreach (var output in new[] { deckList, buildUp, itemPriority })
             ReplaceRegisteredItemReferences(output);
 
         await SaveAsync(new Dictionary<string, JsonArray>
@@ -131,6 +156,105 @@ internal static class DeckList
             ["RecommendedAugments.json"] = recommendedAugments
         });
         Console.WriteLine($"[SUCCESS] 메타 덱 {deckList.Count}개 저장 완료");
+        _requestClient = null;
+    }
+
+    private static async Task<Dictionary<string, string>> LoadDeckActionIdsAsync()
+    {
+        var requiredActions = new[] { BoardActionName, AugmentActionName };
+        try
+        {
+            var json = await File.ReadAllTextAsync(NextAction.OutputPath);
+            var actions = JsonSerializer.Deserialize<Dictionary<string, string?>>(json);
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var name in requiredActions)
+            {
+                if (actions is null || !actions.TryGetValue(name, out var actionId))
+                {
+                    Console.WriteLine($"[ERROR] Next-Action 누락 ({name})");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(actionId) || actionId.Length < 40 ||
+                    !actionId.All(Uri.IsHexDigit))
+                {
+                    Console.WriteLine($"[ERROR] Next-Action ID 형식 오류 ({name})");
+                    continue;
+                }
+
+                result.Add(name, actionId);
+                Console.WriteLine($"[INFO] Next-Action 로드 ({name}, {actionId})");
+            }
+
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            foreach (var name in requiredActions)
+                Console.WriteLine($"[ERROR] Next-Action 로드 실패 ({name}, {NextAction.OutputPath}, {ex.Message})");
+            return new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+    }
+
+    private static async Task<(JsonObject Data, Dictionary<string, JsonNode?> Rows)> RequestDeckActionAsync(
+        string actionLabel, string deckId, string actionId, string payload)
+    {
+        try
+        {
+            var response = await RequestPostAsync(actionId, payload);
+            return ReadPostFlight(response, deckId);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
+            or InvalidDataException or InvalidOperationException or JsonException)
+        {
+            throw new InvalidDataException($"메타 덱 {actionLabel} POST 처리 실패 ({deckId}, {ex.Message})", ex);
+        }
+    }
+
+    private static async Task<string> RequestPostAsync(string nextAction, string payload)
+    {
+        var client = _requestClient
+            ?? throw new InvalidOperationException("메타 덱 요청용 HttpClient가 준비되지 않았다.");
+        using var payloadDocument = JsonDocument.Parse(payload);
+        var deckId = payloadDocument.RootElement[0].GetProperty("deckId").GetString();
+        if (string.IsNullOrWhiteSpace(deckId))
+            throw new InvalidDataException("POST payload의 deckId가 비어 있다.");
+
+        var requestUrl = $"{Url}&deckId={Uri.EscapeDataString(deckId)}";
+        using var request = new HttpRequestMessage(HttpMethod.Post, requestUrl);
+        request.Headers.Accept.ParseAdd("text/x-component");
+        request.Headers.TryAddWithoutValidation("Next-Action", nextAction);
+        request.Headers.TryAddWithoutValidation("Origin", "https://op.gg");
+        request.Headers.Referrer = new Uri(requestUrl);
+        request.Headers.TryAddWithoutValidation("Next-Router-State-Tree", RouterStateTree);
+        request.Content = new StringContent(payload, Encoding.UTF8, "text/plain");
+
+        try
+        {
+            using var response = await client.SendAsync(request);
+            var body = await response.Content.ReadAsStringAsync();
+            var contentType = response.Content.Headers.ContentType?.MediaType;
+            var rejected = response.Headers.TryGetValues("x-nextjs-action-not-found", out var values) &&
+                values.Contains("1", StringComparer.OrdinalIgnoreCase);
+
+            if (rejected)
+                throw new InvalidOperationException($"Server Action 거부 (HTTP {(int)response.StatusCode}): {body}");
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException(
+                    $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: {body}", null, response.StatusCode);
+            if (!string.Equals(contentType, "text/x-component", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"예상하지 못한 응답 Content-Type ({contentType ?? "없음"}): {body}");
+            if (string.IsNullOrWhiteSpace(body))
+                throw new InvalidDataException("POST 응답 본문이 비어 있다.");
+
+            Console.WriteLine($"[INFO] 메타 덱 Server Action POST 성공 (HTTP {(int)response.StatusCode})");
+            return body;
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.WriteLine($"[ERROR] 메타 덱 Server Action HTTP 요청 실패 ({ex.Message})");
+            throw;
+        }
     }
 
     private static async Task<HtmlDocument> DownloadAsync(HttpClient client, string url)
@@ -138,6 +262,103 @@ internal static class DeckList
         var document = new HtmlDocument();
         document.LoadHtml(await client.GetStringAsync(url));
         return document;
+    }
+
+    private static string BuildBoardPositionPayload(HtmlDocument detail, string deckId)
+    {
+        var anchors = detail.DocumentNode.SelectNodes(
+            "//a[@aria-label='팀 빌더' and starts-with(@href, '/ko/tft/tools/team-builder?')]");
+        if (anchors is null)
+            throw new InvalidDataException("팀 빌더 링크 누락");
+
+        Dictionary<string, string>? matchingParameters = null;
+        foreach (var anchor in anchors)
+        {
+            var href = HtmlEntity.DeEntitize(anchor.GetAttributeValue("href", "")).Trim();
+            if (!Uri.TryCreate(new Uri("https://op.gg"), href, out var uri) ||
+                uri.GetLeftPart(UriPartial.Authority) != "https://op.gg" ||
+                uri.AbsolutePath != "/ko/tft/tools/team-builder")
+                continue;
+
+            Dictionary<string, string> parameters;
+            try
+            {
+                parameters = ParseQueryParameters(uri.Query);
+            }
+            catch (InvalidDataException)
+            {
+                continue;
+            }
+
+            if (parameters.TryGetValue("deckId", out var linkedDeckId) &&
+                string.Equals(linkedDeckId, deckId, StringComparison.Ordinal))
+            {
+                matchingParameters = parameters;
+                break;
+            }
+        }
+
+        if (matchingParameters is null)
+            throw new InvalidDataException("현재 deckId와 일치하는 팀 빌더 링크를 찾을 수 없음 (deckId)");
+
+        var generation = ReadRequiredQueryParameter(matchingParameters, "generation");
+        var generationParts = generation.Split('/', StringSplitOptions.None);
+        if (generationParts.Length != 2 || string.IsNullOrWhiteSpace(generationParts[0]) ||
+            string.IsNullOrWhiteSpace(generationParts[1]))
+            throw new InvalidDataException("generation 값에 artifactVersion/runId 쌍이 올바르게 포함되지 않음 (generation)");
+
+        var artifactVersion = generationParts[0];
+        var runId = generationParts[1];
+        if (!artifactVersion.StartsWith("set", StringComparison.Ordinal))
+            throw new InvalidDataException("artifactVersion에 set 접두사가 없음 (artifactVersion)");
+
+        var versionSeparator = artifactVersion.IndexOf("-v", 3, StringComparison.Ordinal);
+        if (versionSeparator <= 3 || versionSeparator + 2 >= artifactVersion.Length ||
+            !int.TryParse(artifactVersion.AsSpan(3, versionSeparator - 3), NumberStyles.None,
+                CultureInfo.InvariantCulture, out var set) || set <= 0)
+            throw new InvalidDataException("artifactVersion에서 set 번호를 추출할 수 없음 (set)");
+
+        var patch = ReadRequiredQueryParameter(matchingParameters, "version");
+        return JsonSerializer.Serialize(new[]
+        {
+            new
+            {
+                deckId,
+                generation = new { artifactVersion, runId, set, patch },
+                region = "kr",
+                window = 72,
+                locale = "ko"
+            }
+        });
+    }
+
+    private static Dictionary<string, string> ParseQueryParameters(string query)
+    {
+        var parameters = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var component in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = component.IndexOf('=');
+            var key = DecodeQueryComponent(separator < 0 ? component : component[..separator]);
+            var value = DecodeQueryComponent(separator < 0 ? "" : component[(separator + 1)..]);
+            if (!parameters.TryAdd(key, value))
+                throw new InvalidDataException($"팀 빌더 링크의 query parameter 중복 ({key})");
+        }
+
+        return parameters;
+    }
+
+    private static string DecodeQueryComponent(string value)
+    {
+        return Uri.UnescapeDataString(value.Replace("+", " ", StringComparison.Ordinal));
+    }
+
+    private static string ReadRequiredQueryParameter(
+        Dictionary<string, string> parameters, string name)
+    {
+        if (!parameters.TryGetValue(name, out var value) || string.IsNullOrWhiteSpace(value))
+            throw new InvalidDataException($"팀 빌더 링크의 필수 query parameter 누락 또는 빈 값 ({name})");
+
+        return value;
     }
 
     private static string? ReadDeckId(HtmlNode link)
@@ -229,10 +450,80 @@ internal static class DeckList
         return null;
     }
 
-    private static JsonNode? Resolve(
-        JsonNode? node, Dictionary<string, JsonNode?> rows, HashSet<string>? active = null)
+    private static (JsonObject Data, Dictionary<string, JsonNode?> Rows) ReadPostFlight(string flight, string deckId)
     {
-        if (node is JsonObject obj)
+        var rows = new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase);
+        var bytes = Encoding.UTF8.GetBytes(flight);
+        var start = 0;
+        while (start < bytes.Length)
+        {
+            if (bytes[start] is (byte)'\r' or (byte)'\n')
+            {
+                start++;
+                continue;
+            }
+
+            var separator = Array.IndexOf(bytes, (byte)':', start);
+            if (separator < 0 || separator + 1 == bytes.Length)
+                throw new InvalidDataException("메타 덱 POST Flight 행이 올바르지 않다.");
+            var id = Encoding.ASCII.GetString(bytes, start, separator - start);
+            if (!id.All(Uri.IsHexDigit))
+                throw new InvalidDataException("메타 덱 POST Flight 행 ID가 올바르지 않다.");
+
+            start = separator + 1;
+            if (id.Length != 0 && bytes[start] == 'T')
+            {
+                var comma = Array.IndexOf(bytes, (byte)',', start + 1);
+                if (comma < 0 || !int.TryParse(Encoding.ASCII.GetString(bytes, start + 1, comma - start - 1),
+                    NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var length)
+                    || length < 0 || length > bytes.Length - comma - 1)
+                    throw new InvalidDataException($"메타 덱 POST Flight 텍스트 길이 오류 ({id}).");
+
+                if (!rows.TryAdd(id, JsonValue.Create(Encoding.UTF8.GetString(bytes, comma + 1, length))))
+                    throw new InvalidDataException($"메타 덱 POST Flight 행 ID 중복 ({id}).");
+                start = comma + 1 + length;
+                continue;
+            }
+
+            var end = Array.IndexOf(bytes, (byte)'\n', start);
+            if (end < 0)
+                end = bytes.Length;
+            var frame = bytes.AsSpan(start, end - start);
+            start = end + 1;
+            if (frame.IsEmpty || id.Length == 0)
+                continue;
+            if (frame[0] == 'E')
+                throw new InvalidDataException($"서버가 메타 덱 POST Flight 오류를 반환했다 ({id}).");
+            if ((frame[0] is (byte)'{' or (byte)'[' or (byte)'"' or (byte)'-'
+                or >= (byte)'0' and <= (byte)'9' or (byte)'t' or (byte)'f' or (byte)'n')
+                && !rows.TryAdd(id, JsonNode.Parse(frame)))
+                throw new InvalidDataException($"메타 덱 POST Flight 행 ID 중복 ({id}).");
+        }
+
+        if (!rows.TryGetValue("0", out var rootNode) || rootNode is not JsonObject root
+            || Resolve(root["a"], rows, post: true) is not JsonObject result)
+            throw new InvalidDataException("메타 덱 POST Flight의 Server Action 결과가 누락됐다.");
+        if (Resolve(result["ok"], rows, post: true) is not JsonValue ok || !ok.TryGetValue<bool>(out var succeeded) || !succeeded
+            || Resolve(result["data"], rows, post: true) is not JsonObject data)
+            throw new InvalidDataException("메타 덱 POST Server Action이 유효한 데이터를 반환하지 않았다.");
+
+        var query = Resolve(root["q"], rows, post: true);
+        if (query is JsonValue queryValue && queryValue.TryGetValue<string>(out var queryText)
+            && ParseQueryParameters(queryText).TryGetValue("deckId", out var responseDeckId)
+            && responseDeckId != deckId)
+            throw new InvalidDataException($"메타 덱 POST 요청과 응답의 덱 ID가 다르다 ({responseDeckId}).");
+        if (data.TryGetPropertyValue("deckId", out var dataDeckId)
+            && (Resolve(dataDeckId, rows, post: true) is not JsonValue idValue
+                || !idValue.TryGetValue<string>(out var returnedId) || returnedId != deckId))
+            throw new InvalidDataException("메타 덱 POST 결과의 덱 ID가 요청과 다르다.");
+
+        return (data, rows);
+    }
+
+    private static JsonNode? Resolve(
+        JsonNode? node, Dictionary<string, JsonNode?> rows, HashSet<string>? active = null, bool post = false)
+    {
+        if (!post && node is JsonObject obj)
         {
             var result = new JsonObject();
             foreach (var field in obj)
@@ -249,19 +540,27 @@ internal static class DeckList
             return result;
         }
 
-        if (node is JsonArray array)
+        if (!post && node is JsonArray array)
             return new JsonArray(array.Select(element => Resolve(element, rows, active)).ToArray());
 
         if (node is not JsonValue value || !value.TryGetValue<string>(out var text)
             || !text.StartsWith('$'))
-            return node?.DeepClone();
+            return post ? node : node?.DeepClone();
 
         if (text.StartsWith("$$", StringComparison.Ordinal))
             return JsonValue.Create(text[1..]);
 
-        var path = text[1..].Split(':');
+        var path = text[(post && text.StartsWith("$@", StringComparison.Ordinal) ? 2 : 1)..].Split(':');
         if (path[0].Length == 0 || !path[0].All(Uri.IsHexDigit))
+        {
+            if (post)
+            {
+                if (text == "$undefined")
+                    return null;
+                throw new InvalidDataException($"지원하지 않는 메타 덱 POST Flight 참조 ({text}).");
+            }
             return node.DeepClone();
+        }
 
         active ??= new HashSet<string>(StringComparer.Ordinal);
         if (!active.Add(text) || !rows.TryGetValue(path[0], out var target))
@@ -270,7 +569,7 @@ internal static class DeckList
         foreach (var segment in path.Skip(1))
         {
             if (target is JsonValue)
-                target = Resolve(target, rows, active);
+                target = Resolve(target, rows, active, post);
 
             if (target is JsonObject fields && fields.TryGetPropertyValue(segment, out var field))
                 target = field;
@@ -285,7 +584,7 @@ internal static class DeckList
                 throw new InvalidDataException($"잘못된 메타 덱 Flight 참조 경로: {text}");
         }
 
-        var resultNode = Resolve(target, rows, active);
+        var resultNode = Resolve(target, rows, active, post);
         active.Remove(text);
         return resultNode;
     }
@@ -364,14 +663,230 @@ internal static class DeckList
             ?? throw new InvalidDataException($"메타 덱 배열 누락: {field}");
     }
 
-    private static async Task<Dictionary<string, HashSet<string>>> LoadReferencesAsync()
+    private static JsonArray NormalizeLevelBoards(
+        JsonObject data, Dictionary<string, JsonNode?> rows, Dictionary<string, HashSet<string>> references,
+        Dictionary<string, string> itemTypes, string deckId, HashSet<(string, string)> reported)
+    {
+        var source = Resolve(data["boards"], rows, post: true) as JsonArray
+            ?? throw new InvalidDataException($"메타 덱 배치 보드 배열 누락 ({deckId}).");
+        var levels = new JsonArray();
+        var boardsByLevel = new Dictionary<int, JsonArray>();
+        var unitCount = 0;
+        var instrumentCount = 0;
+        var invalidPositions = 0;
+
+        foreach (var entry in source)
+        {
+            var board = Resolve(entry, rows, post: true) as JsonObject
+                ?? throw new InvalidDataException($"메타 덱 배치 보드 형식 오류 ({deckId}).");
+            var boardId = (Resolve(board["id"], rows, post: true) as JsonValue)?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(boardId))
+                throw new InvalidDataException($"메타 덱 배치 보드 ID 누락 ({deckId}).");
+            if (Resolve(board["level"], rows, post: true) is not JsonValue levelValue
+                || !levelValue.TryGetValue<int>(out var level) || level <= 0)
+                throw new InvalidDataException($"메타 덱 배치 보드 레벨 오류 ({deckId}, {boardId}).");
+            var play = Resolve(board["play"], rows, post: true);
+            var winRate = Resolve(board["winRate"], rows, post: true);
+            if (play?.GetValueKind() != JsonValueKind.Number || winRate?.GetValueKind() != JsonValueKind.Number)
+                throw new InvalidDataException($"메타 덱 배치 보드 통계 누락 또는 형식 오류 ({deckId}, {boardId}).");
+
+            var sourceUnits = Resolve(board["units"], rows, post: true) as JsonArray
+                ?? throw new InvalidDataException($"메타 덱 배치 유닛 배열 누락 ({deckId}, {boardId}).");
+            var units = new JsonArray();
+            for (var index = 0; index < sourceUnits.Count; index++)
+            {
+                var unit = Resolve(sourceUnits[index], rows, post: true) as JsonObject
+                    ?? throw new InvalidDataException($"메타 덱 배치 유닛 형식 오류 ({deckId}, {boardId}).");
+                unitCount++;
+                var cell = Resolve(unit["cell"], rows, post: true) as JsonObject;
+                if (Resolve(cell?["x"], rows, post: true) is not JsonValue xValue
+                    || !xValue.TryGetValue<int>(out var x)
+                    || Resolve(cell?["y"], rows, post: true) is not JsonValue yValue
+                    || !yValue.TryGetValue<int>(out var y))
+                {
+                    invalidPositions++;
+                    Console.WriteLine($"[WARNING] 메타 덱 배치 좌표 누락 또는 형식 오류 ({deckId}, {boardId}, 유닛 {index + 1})");
+                    continue;
+                }
+
+                var normalized = NormalizeBoardUnit(unit, rows, references, itemTypes, deckId, reported);
+                normalized["x"] = x;
+                normalized["y"] = y;
+                if (ReadString(normalized, "unitType") == "instrument")
+                    instrumentCount++;
+                units.Add(normalized);
+            }
+
+            var traits = Resolve(board["traits"], rows, post: true) as JsonArray
+                ?? throw new InvalidDataException($"메타 덱 배치 특성 배열 누락 ({deckId}, {boardId}).");
+            var synergies = new JsonArray();
+            foreach (var traitEntry in traits)
+            {
+                var trait = Resolve(traitEntry, rows, post: true) as JsonObject
+                    ?? throw new InvalidDataException($"메타 덱 배치 특성 형식 오류 ({deckId}, {boardId}).");
+                var reference = ReadPostReference(trait["trait"] ?? trait, rows, "배치 특성", deckId);
+                var synergy = new JsonObject
+                {
+                    ["synergyId"] = MapReference(reference, "synergy", deckId, references, reported, "levelBoards.traits")
+                };
+                CopyScalar(synergy, "count", Resolve(trait["count"], rows, post: true));
+                CopyScalar(synergy, "style", Resolve(trait["style"], rows, post: true));
+                synergies.Add(synergy);
+            }
+
+            if (!boardsByLevel.TryGetValue(level, out var boards))
+            {
+                boards = new JsonArray();
+                boardsByLevel.Add(level, boards);
+                levels.Add(new JsonObject { ["level"] = level, ["boards"] = boards });
+            }
+            boards.Add(new JsonObject
+            {
+                ["boardId"] = boardId,
+                ["play"] = play!.DeepClone(),
+                ["winRate"] = winRate!.DeepClone(),
+                ["units"] = units,
+                ["synergies"] = synergies
+            });
+        }
+
+        if (invalidPositions > 0)
+            throw new InvalidDataException($"메타 덱 배치 좌표 누락 또는 오류 {invalidPositions}개 ({deckId}).");
+        var levelCounts = string.Join(", ", levels.OfType<JsonObject>()
+            .Select(entry => $"{entry["level"]}레벨 {entry["boards"]!.AsArray().Count}개"));
+        Console.WriteLine($"[SUCCESS] 메타 덱 배치 파싱 ({deckId}, 레벨 {levels.Count}개, 보드 {source.Count}개, "
+            + $"유닛 {unitCount}개, 악기 {instrumentCount}개, 좌표 오류 {invalidPositions}개, [{levelCounts}])");
+        return levels;
+    }
+
+    private static JsonObject NormalizeBoardUnit(
+        JsonObject unit, Dictionary<string, JsonNode?> rows, Dictionary<string, HashSet<string>> references,
+        Dictionary<string, string> itemTypes, string deckId, HashSet<(string, string)> reported)
+    {
+        var reference = ReadPostReference(unit["champion"] ?? unit, rows, "배치 유닛", deckId);
+        var result = new JsonObject();
+        var sourceKey = reference is JsonObject fields
+            ? ReadString(fields, "key") ?? ReadString(fields, "id") ?? ReadString(fields, "mappedId")
+            : reference.GetValue<string>();
+        var unitType = (Resolve(unit["unitType"] ?? unit["type"], rows, post: true) as JsonValue)?.GetValue<string>();
+        var instrument = string.Equals(unitType, "instrument", StringComparison.OrdinalIgnoreCase)
+            || sourceKey?.Contains("Instrument", StringComparison.OrdinalIgnoreCase) == true;
+        var special = instrument || (!string.IsNullOrWhiteSpace(unitType)
+            && !string.Equals(unitType, "champion", StringComparison.OrdinalIgnoreCase))
+            || (Resolve(unit["cost"], rows, post: true) is JsonValue cost
+                && cost.TryGetValue<int>(out var unitCost) && unitCost == 0);
+        if (special)
+        {
+            if (string.IsNullOrWhiteSpace(sourceKey))
+                throw new InvalidDataException($"메타 덱 특수 배치 유닛의 원본 ID가 누락됐다 ({deckId}).");
+            var existingId = MatchReference(sourceKey, references["champion"]);
+            if (existingId is null && reference is JsonObject specialReference)
+            {
+                var image = ReadString(specialReference, "imageUrl") ?? ReadString(specialReference, "tileImageUrl");
+                if (Uri.TryCreate(image, UriKind.Absolute, out var imageUri))
+                    existingId = MatchReference(Uri.UnescapeDataString(Path.GetFileNameWithoutExtension(imageUri.AbsolutePath)),
+                        references["champion"]);
+            }
+            result["unitId"] = existingId ?? sourceKey;
+            if (instrument)
+                result["unitType"] = "instrument";
+            else if (reported.Add(("specialUnit", sourceKey)))
+                Console.WriteLine($"[WARNING] 메타 덱 특수 배치 유닛 유형 미확인 ({deckId}, {sourceKey}, {unitType ?? "유형 없음"})");
+        }
+        else
+        {
+            result["championId"] = MapReference(reference, "champion", deckId, references, reported, "levelBoards.units");
+        }
+
+        var items = Resolve(unit["items"], rows, post: true) as JsonArray
+            ?? throw new InvalidDataException($"메타 덱 배치 유닛 아이템 배열 누락 ({deckId}, {sourceKey}).");
+        foreach (var itemEntry in items)
+        {
+            var item = Resolve(itemEntry, rows, post: true);
+            var wrapper = item as JsonObject;
+            var itemReference = ReadPostReference(wrapper?["item"] ?? item, rows, "배치 아이템", deckId);
+            var mapped = MapReference(itemReference, "item", deckId, references, reported, "levelBoards.items",
+                registerItem: false);
+            var category = (Resolve(wrapper?["itemCategory"] ?? wrapper?["category"]
+                ?? (Resolve(wrapper?["item"], rows, post: true) as JsonObject)?["category"], rows, post: true)
+                as JsonValue)?.GetValue<string>();
+            if (category is null && mapped is JsonValue mappedValue)
+                itemTypes.TryGetValue(mappedValue.GetValue<string>(), out category);
+            var field = category switch
+            {
+                "artifact" => "artifactIds",
+                "radiant" => "radiantIds",
+                _ => "itemIds"
+            };
+            if (result[field] is not JsonArray ids)
+            {
+                ids = new JsonArray();
+                result[field] = ids;
+            }
+            ids.Add(mapped);
+        }
+        return result;
+    }
+
+    private static JsonObject NormalizeRecommendedAugments(
+        JsonObject data, Dictionary<string, JsonNode?> rows, Dictionary<string, HashSet<string>> references,
+        string deckId, HashSet<(string, string)> reported)
+    {
+        var output = new JsonObject { ["deckId"] = deckId };
+        var total = 0;
+        foreach (var (tier, entry) in data)
+        {
+            if (tier == "deckId")
+                continue;
+            if (tier is not ("S" or "A" or "B") || Resolve(entry, rows, post: true) is not JsonArray group)
+                throw new InvalidDataException($"메타 덱 추천 증강체 그룹 형식 오류 ({deckId}, {tier}).");
+            var ids = new JsonArray();
+            foreach (var augment in group)
+            {
+                var reference = ReadPostReference(augment, rows, "추천 증강체", deckId);
+                ids.Add(MapReference(reference, "augment", deckId, references, reported, "recommendedAugments." + tier));
+            }
+            total += ids.Count;
+            output.Add(tier, ids);
+        }
+        if (!output.ContainsKey("S") || !output.ContainsKey("A") || !output.ContainsKey("B"))
+            throw new InvalidDataException($"메타 덱 추천 증강체 그룹 누락 ({deckId}).");
+        Console.WriteLine($"[SUCCESS] 메타 덱 추천 증강체 파싱 ({deckId}, 그룹 {output.Count - 1}개, 증강체 {total}개)");
+        return output;
+    }
+
+    private static JsonNode ReadPostReference(
+        JsonNode? node, Dictionary<string, JsonNode?> rows, string label, string deckId)
+    {
+        var source = Resolve(node, rows, post: true);
+        if (source is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text))
+            return value;
+        if (source is JsonObject obj)
+        {
+            var reference = new JsonObject();
+            foreach (var field in new[] { "key", "id", "mappedId", "imageUrl", "tileImageUrl" })
+            {
+                if (Resolve(obj[field], rows, post: true) is JsonValue scalar
+                    && scalar.TryGetValue<string>(out var content) && !string.IsNullOrWhiteSpace(content))
+                    reference[field] = content;
+            }
+            if (reference.Count > 0)
+                return reference;
+        }
+        throw new InvalidDataException($"메타 덱 {label} 원본 식별자 누락 ({deckId}).");
+    }
+
+    private static async Task<(Dictionary<string, HashSet<string>> References, Dictionary<string, string> ItemTypes)>
+        LoadReferencesAsync()
     {
         var references = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var itemTypes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (kind, path) in new[]
         {
             ("champion", Path.Combine("Roster", "Champions", "data.json")),
             ("item", Path.Combine("Items", "index.json")),
-            ("synergy", Path.Combine("Roster", "Synergy", "data.json"))
+            ("synergy", Path.Combine("Roster", "Synergy", "data.json")),
+            ("augment", Path.Combine("Augments", "data.json"))
         })
         {
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -383,8 +898,11 @@ internal static class DeckList
                 foreach (var entry in data)
                 {
                     var id = entry?["id"]?.GetValue<string>();
-                    if (!string.IsNullOrWhiteSpace(id))
-                        ids.Add(id);
+                    if (string.IsNullOrWhiteSpace(id))
+                        continue;
+                    ids.Add(id);
+                    if (kind == "item" && entry is JsonObject item && ReadString(item, "type") is { } itemType)
+                        itemTypes.TryAdd(id, itemType);
                 }
             }
             if (ids.Count == 0)
@@ -392,7 +910,7 @@ internal static class DeckList
             references.Add(kind, ids);
         }
 
-        return references;
+        return (references, itemTypes);
     }
 
     private static JsonObject BuildDeckEntry(
@@ -950,7 +1468,7 @@ internal static class DeckList
     private static JsonNode? MapReference(
         JsonNode? source, string kind, string deckId,
         Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported,
-        string? fieldContext = null)
+        string? fieldContext = null, bool registerItem = true)
     {
         if (source is null)
             return null;
@@ -991,7 +1509,7 @@ internal static class DeckList
             return JsonValue.Create(mappedId)!;
 
         var sourceId = key ?? existingMappedId ?? fileName ?? image ?? source?.ToJsonString() ?? "(empty)";
-        if (kind == "item")
+        if (kind == "item" && registerItem)
             QueueUnmappedItem(sourceElement, key, existingMappedId, fileName, image, sourceId);
         var reportKey = $"{sourceId}|{fieldContext}|{sourceElement?.ToJsonString()}";
         if (reported.Add((kind, reportKey)))
@@ -1188,6 +1706,8 @@ internal static class DeckList
         {
             foreach (var field in obj.Select(property => property.Key).ToArray())
             {
+                if (field == "levelBoards")
+                    continue;
                 var value = obj[field];
                 if (field == "unmappedSourceId" && value is JsonValue sourceValue
                     && sourceValue.TryGetValue<string>(out var sourceId)
@@ -1374,6 +1894,8 @@ internal static class DeckList
 
             if (Directory.Exists(backup))
                 Directory.Delete(backup, true);
+            foreach (var file in outputs.Keys)
+                Console.WriteLine($"[SUCCESS] 메타 덱 JSON 저장 ({Path.GetFullPath(Path.Combine(OutputPath, file))})");
         }
         finally
         {

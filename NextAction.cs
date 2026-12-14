@@ -21,7 +21,8 @@ internal static class NextAction
         """;
 
     internal static readonly string OutputPath = Path.Combine(OutputDirectory, "NextAction.json");
-    private static readonly string[] TargetActions = [PositionAction, "getTftStatsCompsDataAction"];
+    private static readonly string[] TargetActions =
+        [PositionAction, "getTftStatsCompsDataAction", "getTftCompBuildUpAction", "getTftCompAugmentTiersAction"];
     private static readonly Regex FlightPush = new(
         @"(?:^|;)\s*self\.__next_f\.push\(\s*\[\s*(?<type>[13])\s*,\s*(?<value>" +
         JsonStringPattern + @")\s*\]\s*\)", RegexOptions.CultureInvariant);
