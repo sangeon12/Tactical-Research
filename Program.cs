@@ -39,9 +39,9 @@ internal static class Program
         await NextAction.CollectAsync();
         await Items.CollectAsync();
         await Roster.CollectAsync();
-        //await Items.CollectCompatibilityAsync();
-        //await Augments.CollectAsync();
-        //await GameRules.CollectAsync();
-        //await MetaDecks.CollectAsync();
+        await Items.CollectCompatibilityAsync();
+        await Augments.CollectAsync();
+        await GameRules.CollectAsync();
+        await MetaDecks.CollectAsync();
     }
 }
