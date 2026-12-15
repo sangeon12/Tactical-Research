@@ -23,6 +23,10 @@ internal static class DeckList
     private static readonly string OutputPath = Path.Combine(DataPath, "MetaDecks");
     private static readonly Dictionary<string, JsonObject> UnmappedItems = MetaDeckReferences.UnmappedItems;
     private static readonly Dictionary<string, string> UnmappedItemAliases = MetaDeckReferences.UnmappedItemAliases;
+    private static readonly HashSet<string> DeckUnitExcludedFields = new(StringComparer.Ordinal)
+    {
+        "observedStar", "isCore", "itemIds", "artifactIds", "position"
+    };
     private static HttpClient? _requestClient;
 
     private static readonly JsonSerializerOptions Options = new()
@@ -99,7 +103,8 @@ internal static class DeckList
             var guide = data["guide"] as JsonObject
                 ?? throw new InvalidDataException($"메타 덱 가이드 누락: {deckId}");
             var reportedMappings = new HashSet<(string, string)>();
-            var overview = BuildDeckEntry(deckId, tier, listEntry, data, guide,
+            var strategy = ReadStrategyText(detail, deckId);
+            var overview = BuildDeckEntry(deckId, tier, listEntry, data, guide, strategy,
                 references, reportedMappings);
             var build = BuildUp.BuildEntry(deckId, guide, references, reportedMappings);
             var items = ItemPriority.BuildEntry(deckId, guide,
@@ -339,6 +344,27 @@ internal static class DeckList
         return null;
     }
 
+    private static string ReadStrategyText(HtmlDocument document, string deckId)
+    {
+        var links = document.DocumentNode.SelectNodes(CardXPath)
+            ?? throw new InvalidDataException("메타 덱 전략 배지 링크 누락");
+        foreach (var link in links)
+        {
+            if (!string.Equals(ReadDeckId(link), deckId, StringComparison.Ordinal))
+                continue;
+            HtmlNode? card = link;
+            while (card is not null && !string.Equals(card.Name, "article", StringComparison.OrdinalIgnoreCase))
+                card = card.ParentNode;
+            var badge = card?.SelectSingleNode(".//span[@data-tft-comp-strategy='true']");
+            var text = HtmlEntity.DeEntitize(badge?.InnerText ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(text))
+                return text;
+            throw new InvalidDataException($"메타 덱 전략 배지 텍스트 누락: {deckId}");
+        }
+
+        throw new InvalidDataException($"메타 덱 전략 배지 대상 링크 누락: {deckId}");
+    }
+
     private static JsonObject ReadFlight(
         HtmlDocument document, out Dictionary<string, JsonNode?> rows)
     {
@@ -566,29 +592,26 @@ internal static class DeckList
     }
 
     private static JsonObject BuildDeckEntry(
-        string deckId, string tier, JsonObject listing, JsonObject data, JsonObject guide,
+        string deckId, string tier, JsonObject listing, JsonObject data, JsonObject guide, string strategy,
         Dictionary<string, HashSet<string>> references, HashSet<(string, string)> reported)
     {
         var comp = data["comp"] as JsonObject;
         var sourceUnits = listing["units"] as JsonArray ?? comp?["units"] as JsonArray ?? new JsonArray();
-        var positions = ReadPositions(guide["positioning"]?["units"] as JsonArray,
-            references, deckId, reported);
         var units = new JsonArray();
         foreach (var source in sourceUnits)
         {
             var unit = MetaDeckReferences.NormalizeUnit(source, references, deckId, reported,
-                fieldContext: "DeckList.units");
+                fieldContext: "DeckList.units", excludedFields: DeckUnitExcludedFields);
             var championId = unit["championId"] is JsonValue idValue
                 && idValue.TryGetValue<string>(out var id) ? id : null;
             var detailUnit = FindMatchingUnit(comp?["units"] as JsonArray, championId,
                 deckId, references, reported);
             if (detailUnit is not null)
             {
-                var details = MetaDeckReferences.NormalizeUnit(detailUnit, references, deckId, reported, false);
+                var details = MetaDeckReferences.NormalizeUnit(detailUnit, references, deckId, reported, false,
+                    fieldContext: "DeckList.units", excludedFields: DeckUnitExcludedFields);
                 MergeUnitDetails(unit, details, detailUnit["displayTargetStar"] is not null);
             }
-            if (championId is not null && positions.TryGetValue(championId, out var position))
-                unit["position"] = position;
             units.Add(unit);
         }
         var result = new JsonObject { ["deckId"] = deckId, ["tier"] = tier, ["units"] = units };
@@ -603,8 +626,8 @@ internal static class DeckList
         var conditions = data["guide"]?["conditions"] as JsonObject ?? guide["conditions"] as JsonObject;
         var requirements = new JsonObject();
         MetaDeckReferences.CopyScalar(requirements, "rerollType", conditions?["rerollType"]);
-        if (conditions?["isReroll"]?.GetValue<bool>() == true)
-            requirements["reroll"] = true;
+        requirements["reroll"] = conditions?["isReroll"]?.GetValue<bool>() == true;
+        requirements["strategy"] = strategy;
         if (conditions?["emblemRequired"]?.GetValue<bool>() == true && conditions["emblem"]?["item"] is not null)
             requirements["emblemId"] = MetaDeckReferences.MapReference(conditions["emblem"]?["item"],
                 "item", deckId, references, reported);
@@ -640,14 +663,14 @@ internal static class DeckList
 
     private static void MergeUnitDetails(JsonObject target, JsonObject details, bool hasTargetStar)
     {
-        foreach (var field in new[] { "star", "observedStar", "role", "isCore", "priority", "position" })
+        foreach (var field in new[] { "star", "role", "priority" })
         {
             if (details[field] is null)
                 continue;
             if (target[field] is null || field == "star" && hasTargetStar)
                 target[field] = details[field]!.DeepClone();
         }
-        foreach (var field in new[] { "itemIds", "artifactIds", "radiantIds" })
+        foreach (var field in new[] { "radiantIds" })
         {
             if (details[field] is JsonArray { Count: > 0 } sourceItems && target[field] is JsonArray { Count: 0 })
                 target[field] = sourceItems.DeepClone();
@@ -669,28 +692,7 @@ internal static class DeckList
                     "synergy", deckId, references, reported)
             };
             MetaDeckReferences.CopyScalar(entry, "count", value["count"]);
-            MetaDeckReferences.CopyScalar(entry, "style", value["style"]);
             result.Add(entry);
-        }
-        return result;
-    }
-
-    private static Dictionary<string, int> ReadPositions(
-        JsonArray? source, Dictionary<string, HashSet<string>> references,
-        string deckId, HashSet<(string, string)> reported)
-    {
-        var result = new Dictionary<string, int>(StringComparer.Ordinal);
-        if (source is null)
-            return result;
-        for (var index = 0; index < source.Count; index++)
-        {
-            if (source[index] is not JsonObject entry || entry["unit"] is null
-                || entry["cell"] is not JsonValue cellValue || !cellValue.TryGetValue<int>(out var cell))
-                continue;
-            var mapped = MetaDeckReferences.MapReference(entry["unit"], "champion", deckId, references, reported);
-            if (mapped is JsonValue idValue && idValue.TryGetValue<string>(out var id))
-                result[id] = cell;
-            result[index.ToString(CultureInfo.InvariantCulture)] = cell;
         }
         return result;
     }

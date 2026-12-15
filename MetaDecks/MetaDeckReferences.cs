@@ -159,7 +159,7 @@ internal static class MetaDeckReferences
     internal static JsonObject NormalizeUnit(
         JsonNode? source, Dictionary<string, HashSet<string>> references,
         string deckId, HashSet<(string, string)> reported, bool includeEmptyItems = true,
-        string fieldContext = "units")
+        string fieldContext = "units", HashSet<string>? excludedFields = null)
     {
         var wrapper = source as JsonObject;
         var unit = wrapper?["unit"] as JsonObject ?? wrapper;
@@ -170,11 +170,14 @@ internal static class MetaDeckReferences
             result["championId"] = championId;
         var star = unit?["displayTargetStar"] ?? unit?["star"] ?? wrapper?["displayTargetStar"] ?? wrapper?["star"];
         CopyScalar(result, "star", star);
-        CopyScalar(result, "observedStar", unit?["observedStar"] ?? wrapper?["observedStar"]);
+        if (excludedFields?.Contains("observedStar") != true)
+            CopyScalar(result, "observedStar", unit?["observedStar"] ?? wrapper?["observedStar"]);
         CopyScalar(result, "role", unit?["role"] ?? wrapper?["role"]);
-        CopyScalar(result, "isCore", unit?["isCore"] ?? wrapper?["isCore"]);
+        if (excludedFields?.Contains("isCore") != true)
+            CopyScalar(result, "isCore", unit?["isCore"] ?? wrapper?["isCore"]);
         CopyScalar(result, "priority", unit?["priority"] ?? wrapper?["priority"]);
-        CopyScalar(result, "position", unit?["cell"] ?? wrapper?["cell"]);
+        if (excludedFields?.Contains("position") != true)
+            CopyScalar(result, "position", unit?["cell"] ?? wrapper?["cell"]);
         var itemIds = new JsonArray();
         var artifactIds = new JsonArray();
         var radiantIds = new JsonArray();
@@ -187,6 +190,14 @@ internal static class MetaDeckReferences
                 var reference = itemObject?["item"] ?? item;
                 var category = itemObject?["itemCategory"]?.GetValue<string>()
                     ?? reference?["category"]?.GetValue<string>();
+                var field = category switch
+                {
+                    "artifact" => "artifactIds",
+                    "radiant" => "radiantIds",
+                    _ => "itemIds"
+                };
+                if (excludedFields?.Contains(field) == true)
+                    continue;
                 var target = category switch
                 {
                     "artifact" => artifactIds,
@@ -199,9 +210,9 @@ internal static class MetaDeckReferences
                     target.Add(itemId);
             }
         }
-        if (includeEmptyItems || itemIds.Count > 0)
+        if (excludedFields?.Contains("itemIds") != true && (includeEmptyItems || itemIds.Count > 0))
             result["itemIds"] = itemIds;
-        if (includeEmptyItems || artifactIds.Count > 0)
+        if (excludedFields?.Contains("artifactIds") != true && (includeEmptyItems || artifactIds.Count > 0))
             result["artifactIds"] = artifactIds;
         if (radiantIds.Count > 0)
             result["radiantIds"] = radiantIds;
