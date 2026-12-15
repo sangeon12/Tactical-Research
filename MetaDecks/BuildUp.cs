@@ -91,7 +91,25 @@ internal static class BuildUp
             || (MetaDeckReferences.Resolve(unit["cost"], rows, post: true) is JsonValue cost
                 && cost.TryGetValue<int>(out var unitCost) && unitCost == 0);
         if (special)
-            return null;
+        {
+            if (string.IsNullOrWhiteSpace(sourceKey))
+                throw new InvalidDataException($"메타 덱 특수 유닛의 원본 ID가 누락됐다 ({deckId}).");
+            var unitId = MetaDeckReferences.MatchReference(sourceKey, references["champion"]);
+            if (unitId is null && reference is JsonObject specialReference)
+            {
+                var image = MetaDeckReferences.ReadString(specialReference, "imageUrl")
+                    ?? MetaDeckReferences.ReadString(specialReference, "tileImageUrl");
+                if (Uri.TryCreate(image, UriKind.Absolute, out var imageUri))
+                    unitId = MetaDeckReferences.MatchReference(
+                        Uri.UnescapeDataString(Path.GetFileNameWithoutExtension(imageUri.AbsolutePath)), references["champion"]);
+            }
+            unitId ??= sourceKey;
+            if (reported.Add(("specialUnit", sourceKey)))
+                Console.WriteLine($"[WARNING] 메타 덱 스페셜 유닛 기록 ({deckId}, {sourceKey})");
+            result["unitId"] = unitId;
+            result["unitType"] = instrument ? "instrument" : unitType ?? "special";
+            return result;
+        }
         var championId = MetaDeckReferences.MapReference(reference, "champion", deckId,
             references, reported, "BuildUp.compositions.champions");
         if (championId is not JsonValue)

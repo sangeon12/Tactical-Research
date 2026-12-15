@@ -618,6 +618,24 @@ internal static class DeckList
             "champion", references, deckId, reported, "champion");
         if (flexUnits.Count > 0)
             result["flexChampionIds"] = flexUnits;
+        var coreComponents = new JsonArray();
+        if (guide["coreComponents"] is JsonArray componentEntries)
+        {
+            foreach (var component in componentEntries.OfType<JsonObject>())
+            {
+                var itemId = MetaDeckReferences.MapReference(component["item"], "item", deckId,
+                    references, reported, "DeckList.coreComponents");
+                if (itemId is null)
+                    continue;
+                coreComponents.Add(new JsonObject
+                {
+                    ["itemId"] = itemId,
+                    ["count"] = Math.Max(0, component["copies"]?.GetValue<int>() ?? 1)
+                });
+            }
+        }
+        if (coreComponents.Count > 0)
+            result["coreComponents"] = coreComponents;
         var conditions = data["guide"]?["conditions"] as JsonObject ?? guide["conditions"] as JsonObject;
         var requirements = new JsonObject();
         MetaDeckReferences.CopyScalar(requirements, "rerollType", conditions?["rerollType"]);
