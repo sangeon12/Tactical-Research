@@ -8,27 +8,39 @@ internal static class RecommendedAugments
         JsonObject data, Dictionary<string, JsonNode?> rows, Dictionary<string, HashSet<string>> references,
         string deckId, HashSet<(string, string)> reported)
     {
-        var output = new JsonObject { ["deckId"] = deckId };
-        foreach (var (tier, entry) in data)
+        var augments = new JsonObject();
+        var output = new JsonObject
         {
-            if (tier == "deckId")
-                continue;
-            if (tier is not ("S" or "A" or "B") || MetaDeckReferences.Resolve(entry, rows, post: true) is not JsonArray group)
+            ["deckId"] = deckId,
+            ["augments"] = augments
+        };
+        var tiers = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["S"] = 3,
+            ["A"] = 2,
+            ["B"] = 1
+        };
+        foreach (var (tier, rank) in tiers)
+        {
+            if (!data.TryGetPropertyValue(tier, out var entry)
+                || MetaDeckReferences.Resolve(entry, rows, post: true) is not JsonArray group)
                 throw new InvalidDataException($"메타 덱 추천 증강체 그룹 형식 오류 ({deckId}, {tier}).");
-            var ids = new JsonArray();
             foreach (var augment in group)
             {
                 var reference = MetaDeckReferences.ReadPostReference(augment, rows, "추천 증강체", deckId);
-                ids.Add(MetaDeckReferences.MapReference(reference, "augment", deckId, references, reported,
-                    "recommendedAugments." + tier));
+                var mapped = MetaDeckReferences.MapReference(reference, "augment", deckId, references, reported,
+                    "recommendedAugments." + tier);
+                var id = mapped is JsonValue mappedValue && mappedValue.TryGetValue<string>(out var mappedId)
+                    ? mappedId
+                    : mapped?["unmappedSourceId"]?.GetValue<string>()
+                        ?? throw new InvalidDataException($"메타 덱 추천 증강체 ID 누락 ({deckId}, {tier}).");
+                if (!augments.TryGetPropertyValue(id, out var currentInfo)
+                    || tiers[currentInfo!["tier"]!.GetValue<string>()] < rank)
+                    augments[id] = new JsonObject { ["tier"] = tier };
             }
-            output.Add(tier, ids);
         }
-        if (!output.ContainsKey("S") || !output.ContainsKey("A") || !output.ContainsKey("B"))
-            throw new InvalidDataException($"메타 덱 추천 증강체 그룹 누락 ({deckId}).");
-        var augmentCount = output.Where(entry => entry.Key != "deckId")
-            .Sum(entry => entry.Value?.AsArray().Count ?? 0);
-        Console.WriteLine($"[SUCCESS] 메타 덱 추천 증강체 파싱 ({deckId}, 그룹 {output.Count - 1}개, 증강체 {augmentCount}개)");
+        var augmentCount = augments.Count;
+        Console.WriteLine($"[SUCCESS] 메타 덱 추천 증강체 파싱 ({deckId}, 증강체 {augmentCount}개)");
         return output;
     }
 }
