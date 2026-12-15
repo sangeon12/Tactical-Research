@@ -105,6 +105,9 @@ internal static class Champions
             var championDocument = new HtmlDocument();
             championDocument.LoadHtml(championHtml);
 
+            var (isUnlockable, unlockConditions) =
+                ReadUnlockConditions(championDocument);
+
             var nameNode = championDocument.DocumentNode.SelectSingleNode(
                 "//span[@class='flex flex-wrap items-center gap-2']/span");
 
@@ -274,6 +277,8 @@ internal static class Champions
                 Name = name,
                 Cost = cost,
                 Image = $"Images/{fileName}",
+                IsUnlockable = isUnlockable,
+                UnlockConditions = unlockConditions,
                 Hashes = new Dictionary<string, string>
                 {
                     ["dHash"] = dHash,
@@ -323,6 +328,42 @@ internal static class Champions
 
         Console.WriteLine(
             $"[SUCCESS] 챔피언 {champions.Count}개 갱신 완료");
+    }
+
+    private static (bool IsUnlockable, string[] Conditions)
+        ReadUnlockConditions(HtmlDocument document)
+    {
+        var cards = document.DocumentNode.SelectNodes(
+            "//div[@data-slot='card']");
+
+        if (cards == null)
+            return (false, []);
+
+        foreach (var card in cards)
+        {
+            var title = card.SelectSingleNode(
+                ".//h2[contains(normalize-space(.), '해금 조건')]");
+            var icon = card.SelectSingleNode(
+                ".//img[contains(@src, 'unlock-icon')]");
+
+            if (title == null && icon == null)
+                continue;
+
+            var conditionNodes = card.SelectNodes(
+                ".//div[@data-slot='card-content']//ul/li");
+
+            var conditions = conditionNodes?
+                .Select(node => HtmlEntity.DeEntitize(node.InnerText).Trim())
+                .Where(condition => !string.IsNullOrWhiteSpace(condition))
+                .ToArray() ?? [];
+
+            if (conditions.Length == 0)
+                throw new Exception("해금 조건 카드에서 조건을 찾을 수 없습니다.");
+
+            return (true, conditions);
+        }
+
+        return (false, []);
     }
 
     private static async Task<string> DownloadImageAsync(
@@ -550,6 +591,8 @@ internal static class Champions
         public string Name { get; set; } = "";
         public int Cost { get; set; }
         public string Image { get; set; } = "";
+        public bool IsUnlockable { get; set; }
+        public string[] UnlockConditions { get; set; } = [];
 
         public Dictionary<string, string> Hashes { get; set; } = new();
 
