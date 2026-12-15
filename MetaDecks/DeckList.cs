@@ -40,7 +40,7 @@ internal static class DeckList
     {
         UnmappedItems.Clear();
         UnmappedItemAliases.Clear();
-        var (references, itemTypes) = await LoadReferencesAsync();
+        var references = await LoadReferencesAsync();
         var actionIds = await LoadDeckActionIdsAsync();
         if (!actionIds.TryGetValue(BoardActionName, out var boardActionId)
             || !actionIds.TryGetValue(AugmentActionName, out var augmentActionId))
@@ -106,11 +106,11 @@ internal static class DeckList
             var strategy = ReadStrategyText(detail, deckId);
             var overview = BuildDeckEntry(deckId, tier, listEntry, data, guide, strategy,
                 references, reportedMappings);
-            var build = BuildUp.BuildEntry(deckId, guide, references, reportedMappings);
+            var build = BuildUp.BuildEntry(deckId);
             var items = ItemPriority.BuildEntry(deckId, guide,
                 references, reportedMappings);
             var (boardData, boardRows) = await RequestDeckActionAsync("배치", deckId, boardActionId, payload);
-            BuildUp.AddLevelBoards(build, boardData, boardRows, references, itemTypes, deckId, reportedMappings);
+            BuildUp.AddLevelBoards(build, boardData, boardRows, references, deckId, reportedMappings);
             var (augmentData, augmentRows) = await RequestDeckActionAsync("추천 증강체", deckId, augmentActionId, payload);
             var augments = RecommendedAugments.BuildEntry(augmentData, augmentRows, references, deckId, reportedMappings);
 
@@ -554,11 +554,9 @@ internal static class DeckList
             ?? throw new InvalidDataException($"메타 덱 배열 누락: {field}");
     }
 
-    private static async Task<(Dictionary<string, HashSet<string>> References, Dictionary<string, string> ItemTypes)>
-        LoadReferencesAsync()
+    private static async Task<Dictionary<string, HashSet<string>>> LoadReferencesAsync()
     {
         var references = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        var itemTypes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (kind, path) in new[]
         {
             ("champion", Path.Combine("Roster", "Champions", "data.json")),
@@ -579,16 +577,13 @@ internal static class DeckList
                     if (string.IsNullOrWhiteSpace(id))
                         continue;
                     ids.Add(id);
-                    if (kind == "item" && entry is JsonObject item
-                        && MetaDeckReferences.ReadString(item, "type") is { } itemType)
-                        itemTypes.TryAdd(id, itemType);
                 }
             }
             if (ids.Count == 0)
                 Console.WriteLine($"[WARNING] 미확인 유형 (공통, {fullPath}, 유형 없음)");
             references.Add(kind, ids);
         }
-        return (references, itemTypes);
+        return references;
     }
 
     private static JsonObject BuildDeckEntry(
@@ -825,7 +820,7 @@ internal static class DeckList
         {
             foreach (var field in obj.Select(property => property.Key).ToArray())
             {
-                if (field == "levelBoards")
+                if (field == "levels")
                     continue;
                 var value = obj[field];
                 if (field == "unmappedSourceId" && value is JsonValue sourceValue
