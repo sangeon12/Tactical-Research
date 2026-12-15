@@ -65,7 +65,6 @@ internal static class DeckList
             try
             {
                 payload = BuildBoardPositionPayload(detail, deckId);
-                Console.WriteLine($"[SUCCESS] 배치 payload 생성 ({deckId})");
             }
             catch (InvalidDataException ex)
             {
@@ -170,29 +169,21 @@ internal static class DeckList
             foreach (var name in requiredActions)
             {
                 if (actions is null || !actions.TryGetValue(name, out var actionId))
-                {
-                    Console.WriteLine($"[ERROR] Next-Action 누락 ({name})");
-                    continue;
-                }
+                    throw new InvalidDataException($"Next-Action 함수 ID 누락 ({NextAction.OutputPath}, {name}).");
 
                 if (string.IsNullOrWhiteSpace(actionId) || actionId.Length < 40 ||
                     !actionId.All(Uri.IsHexDigit))
-                {
-                    Console.WriteLine($"[ERROR] Next-Action ID 형식 오류 ({name})");
-                    continue;
-                }
+                    throw new InvalidDataException($"Next-Action ID 형식 오류 ({NextAction.OutputPath}, {name}).");
 
                 result.Add(name, actionId);
-                Console.WriteLine($"[INFO] Next-Action 로드 ({name}, {actionId})");
             }
 
             return result;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            foreach (var name in requiredActions)
-                Console.WriteLine($"[ERROR] Next-Action 로드 실패 ({name}, {NextAction.OutputPath}, {ex.Message})");
-            return new Dictionary<string, string>(StringComparer.Ordinal);
+            throw new InvalidDataException(
+                $"Next-Action 로드 실패 ({NextAction.OutputPath}; 필수 함수: {string.Join(", ", requiredActions)}): {ex.Message}", ex);
         }
     }
 
@@ -229,32 +220,23 @@ internal static class DeckList
         request.Headers.TryAddWithoutValidation("Next-Router-State-Tree", RouterStateTree);
         request.Content = new StringContent(payload, Encoding.UTF8, "text/plain");
 
-        try
-        {
-            using var response = await client.SendAsync(request);
-            var body = await response.Content.ReadAsStringAsync();
-            var contentType = response.Content.Headers.ContentType?.MediaType;
-            var rejected = response.Headers.TryGetValues("x-nextjs-action-not-found", out var values) &&
-                values.Contains("1", StringComparer.OrdinalIgnoreCase);
+        using var response = await client.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+        var contentType = response.Content.Headers.ContentType?.MediaType;
+        var rejected = response.Headers.TryGetValues("x-nextjs-action-not-found", out var values) &&
+            values.Contains("1", StringComparer.OrdinalIgnoreCase);
 
-            if (rejected)
-                throw new InvalidOperationException($"Server Action 거부 (HTTP {(int)response.StatusCode}): {body}");
-            if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException(
-                    $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: {body}", null, response.StatusCode);
-            if (!string.Equals(contentType, "text/x-component", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"예상하지 못한 응답 Content-Type ({contentType ?? "없음"}): {body}");
-            if (string.IsNullOrWhiteSpace(body))
-                throw new InvalidDataException("POST 응답 본문이 비어 있다.");
-
-            Console.WriteLine($"[INFO] 메타 덱 Server Action POST 성공 (HTTP {(int)response.StatusCode})");
-            return body;
-        }
-        catch (HttpRequestException ex)
-        {
-            Console.WriteLine($"[ERROR] 메타 덱 Server Action HTTP 요청 실패 ({ex.Message})");
-            throw;
-        }
+        if (rejected)
+            throw new InvalidOperationException($"Server Action 거부 (HTTP {(int)response.StatusCode} {response.ReasonPhrase}).");
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(
+                $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}.", null, response.StatusCode);
+        if (!string.Equals(contentType, "text/x-component", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                $"예상하지 못한 응답 Content-Type (HTTP {(int)response.StatusCode}, {contentType ?? "없음"}).");
+        if (string.IsNullOrWhiteSpace(body))
+            throw new InvalidDataException($"POST 응답 본문이 비어 있다 (HTTP {(int)response.StatusCode}).");
+        return body;
     }
 
     private static async Task<HtmlDocument> DownloadAsync(HttpClient client, string url)
@@ -687,8 +669,9 @@ internal static class DeckList
                 throw new InvalidDataException($"메타 덱 배치 보드 레벨 오류 ({deckId}, {boardId}).");
             var play = Resolve(board["play"], rows, post: true);
             var winRate = Resolve(board["winRate"], rows, post: true);
-            if (play?.GetValueKind() != JsonValueKind.Number || winRate?.GetValueKind() != JsonValueKind.Number)
-                throw new InvalidDataException($"메타 덱 배치 보드 통계 누락 또는 형식 오류 ({deckId}, {boardId}).");
+            if ((play is not null && play.GetValueKind() != JsonValueKind.Number)
+                || (winRate is not null && winRate.GetValueKind() != JsonValueKind.Number))
+                throw new InvalidDataException($"메타 덱 배치 보드 통계 형식 오류 ({deckId}, {boardId}).");
 
             var sourceUnits = Resolve(board["units"], rows, post: true) as JsonArray
                 ?? throw new InvalidDataException($"메타 덱 배치 유닛 배열 누락 ({deckId}, {boardId}).");
@@ -705,7 +688,7 @@ internal static class DeckList
                     || !yValue.TryGetValue<int>(out var y))
                 {
                     invalidPositions++;
-                    Console.WriteLine($"[WARNING] 메타 덱 배치 좌표 누락 또는 형식 오류 ({deckId}, {boardId}, 유닛 {index + 1})");
+                    Console.WriteLine($"[WARNING] 미확인 유형 ({deckId}, {boardId}:unit:{index + 1}, 유형 없음)");
                     continue;
                 }
 
@@ -743,8 +726,8 @@ internal static class DeckList
             boards.Add(new JsonObject
             {
                 ["boardId"] = boardId,
-                ["play"] = play!.DeepClone(),
-                ["winRate"] = winRate!.DeepClone(),
+                ["play"] = play?.DeepClone() ?? JsonValue.Create(0),
+                ["winRate"] = winRate?.DeepClone() ?? JsonValue.Create(0),
                 ["units"] = units,
                 ["synergies"] = synergies
             });
@@ -791,7 +774,7 @@ internal static class DeckList
             if (instrument)
                 result["unitType"] = "instrument";
             else if (reported.Add(("specialUnit", sourceKey)))
-                Console.WriteLine($"[WARNING] 메타 덱 특수 배치 유닛 유형 미확인 ({deckId}, {sourceKey}, {unitType ?? "유형 없음"})");
+                Console.WriteLine($"[WARNING] 미확인 유형 ({deckId}, {sourceKey}, 유형 없음)");
         }
         else
         {
@@ -833,7 +816,6 @@ internal static class DeckList
         string deckId, HashSet<(string, string)> reported)
     {
         var output = new JsonObject { ["deckId"] = deckId };
-        var total = 0;
         foreach (var (tier, entry) in data)
         {
             if (tier == "deckId")
@@ -846,12 +828,13 @@ internal static class DeckList
                 var reference = ReadPostReference(augment, rows, "추천 증강체", deckId);
                 ids.Add(MapReference(reference, "augment", deckId, references, reported, "recommendedAugments." + tier));
             }
-            total += ids.Count;
             output.Add(tier, ids);
         }
         if (!output.ContainsKey("S") || !output.ContainsKey("A") || !output.ContainsKey("B"))
             throw new InvalidDataException($"메타 덱 추천 증강체 그룹 누락 ({deckId}).");
-        Console.WriteLine($"[SUCCESS] 메타 덱 추천 증강체 파싱 ({deckId}, 그룹 {output.Count - 1}개, 증강체 {total}개)");
+        var augmentCount = output.Where(entry => entry.Key != "deckId")
+            .Sum(entry => entry.Value?.AsArray().Count ?? 0);
+        Console.WriteLine($"[SUCCESS] 메타 덱 추천 증강체 파싱 ({deckId}, 그룹 {output.Count - 1}개, 증강체 {augmentCount}개)");
         return output;
     }
 
@@ -906,7 +889,7 @@ internal static class DeckList
                 }
             }
             if (ids.Count == 0)
-                Console.WriteLine($"[WARNING] 식별자 참조 데이터 없음: {fullPath}");
+                Console.WriteLine($"[WARNING] 미확인 유형 (공통, {fullPath}, 유형 없음)");
             references.Add(kind, ids);
         }
 
@@ -1510,22 +1493,16 @@ internal static class DeckList
 
         var sourceId = key ?? existingMappedId ?? fileName ?? image ?? source?.ToJsonString() ?? "(empty)";
         if (kind == "item" && registerItem)
-            QueueUnmappedItem(sourceElement, key, existingMappedId, fileName, image, sourceId);
+            QueueUnmappedItem(sourceElement, key, existingMappedId, fileName, image, sourceId, deckId);
         var reportKey = $"{sourceId}|{fieldContext}|{sourceElement?.ToJsonString()}";
         if (reported.Add((kind, reportKey)))
-        {
-            var reason = ids.Count == 0 ? "참조 데이터 없음" : "일치하는 ID 또는 이미지 파일명 없음";
-            var sourceDetails = BuildReferenceFailureDetails(sourceElement, key, image);
-            var context = string.IsNullOrWhiteSpace(fieldContext) ? "미지정 위치" : fieldContext;
-            Console.WriteLine($"[WARNING] 메타 덱 식별자 매핑 실패: deckId={deckId}; type={kind}; "
-                + $"sourceId={sourceId}; reason={reason}; field={context}; {sourceDetails}");
-        }
+            Console.WriteLine($"[WARNING] 미확인 유형 ({deckId}, {sourceId}, 유형 없음)");
         return new JsonObject { ["unmappedSourceId"] = sourceId };
     }
 
     private static void QueueUnmappedItem(
         JsonNode? source, string? key, string? mappedId, string? imageId,
-        string? imageUrl, string sourceId)
+        string? imageUrl, string sourceId, string deckId)
     {
         if (source is not JsonObject item || string.IsNullOrWhiteSpace(imageId)
             || string.IsNullOrWhiteSpace(imageUrl)
@@ -1548,7 +1525,7 @@ internal static class DeckList
             if (!UnmappedItemAliases.TryGetValue(alias, out var registeredId))
                 UnmappedItemAliases.Add(alias, imageId);
             else if (!string.Equals(registeredId, imageId, StringComparison.Ordinal))
-                Console.WriteLine($"[WARNING] 미매핑 아이템 별칭 충돌: alias={alias}; first={registeredId}; next={imageId}");
+                Console.WriteLine($"[WARNING] 미확인 유형 ({deckId}, {alias}, 유형 없음)");
         }
     }
 
@@ -1577,7 +1554,7 @@ internal static class DeckList
                 .FirstOrDefault(entry => ReadString(entry, "id") == id);
             if (existingIndex is not null && ReadString(existingIndex, "type") != "combination")
             {
-                Console.WriteLine($"[WARNING] 미매핑 아이템 등록 ID 충돌: id={id}; type={ReadString(existingIndex, "type")}; element={source.ToJsonString()}");
+                Console.WriteLine($"[WARNING] 미확인 유형 (공통, {id}, 유형 없음)");
                 continue;
             }
 
